@@ -1,36 +1,42 @@
-"""校验引擎：连接数据库、逐条执行规则、收集结果。
-
-数据库支持：
-- sqlite：标准库 sqlite3，开箱即用（演示与测试）
-- mysql：可选依赖 pymysql（pip install fin-data-check[mysql]）
-扩展其他数据库：在 connect() 里加一个分支，返回 DB-API 2.0 连接即可，
-占位符差异由 _adapt_placeholders 处理（? -> %s）。
-"""
+"""从只读连接逐条执行校验，统计全部异常，仅保留有限样本。"""
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from .rules import RULE_BUILDERS, Rule
+from .rules import RULE_BUILDERS, CheckQuery, Rule
+
+_BATCH_SIZE = 512
 
 
 @dataclass
 class RuleResult:
     rule: Rule
     passed: bool
-    bad_count: int = 0                       # 不合规行数（或期望不符时为 1）
+    bad_count: int = 0
     sample_rows: list[dict[str, Any]] = field(default_factory=list)
     columns: list[str] = field(default_factory=list)
     sql: str = ""
-    error: str = ""                          # 执行出错时的信息
+    error: str = ""
     duration_ms: float = 0.0
-    note: str = ""                           # 附加说明（如期望值模式的实际值）
+    note: str = ""
+
+    @property
+    def status(self) -> str:
+        if self.error:
+            return "error"
+        if self.passed:
+            return "pass"
+        return "warn" if self.rule.severity == "warn" else "fail"
 
 
 @dataclass
@@ -38,6 +44,7 @@ class CheckReport:
     title: str
     results: list[RuleResult]
     database_desc: str = ""
+    mask_columns: tuple[str, ...] = ()
 
     @property
     def total(self) -> int:
@@ -45,27 +52,52 @@ class CheckReport:
 
     @property
     def passed(self) -> int:
-        return sum(1 for r in self.results if r.passed)
+        return sum(r.passed for r in self.results)
 
     @property
     def failed(self) -> int:
+        """保留原接口，返回所有未通过的规则数（含警告与执行错误）。"""
         return self.total - self.passed
 
     @property
     def error_failed(self) -> int:
-        return sum(1 for r in self.results if not r.passed and r.rule.severity == "error")
+        return sum(r.status == "fail" for r in self.results)
+
+    @property
+    def warn_failed(self) -> int:
+        return sum(r.status == "warn" for r in self.results)
+
+    @property
+    def execution_errors(self) -> int:
+        return sum(r.status == "error" for r in self.results)
+
+
+def _validate_config(config: dict[str, Any]) -> None:
+    if not isinstance(config, dict) or not isinstance(config.get("database"), dict):
+        raise ValueError("配置文件需要 database 字典")
+    if not isinstance(config.get("rules"), list) or not config["rules"]:
+        raise ValueError("rules 必须是至少含一条规则的列表")
+    masks = config.get("mask_columns", [])
+    if not isinstance(masks, list) or any(not isinstance(c, str) or not c.strip() for c in masks):
+        raise ValueError("mask_columns 必须是列名列表")
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
     with open(path, encoding="utf-8") as f:
         config = yaml.safe_load(f)
-    if not isinstance(config, dict):
-        raise ValueError(f"配置文件格式错误: {path}")
-    if "database" not in config:
-        raise ValueError("配置文件缺少 database 段")
-    if not config.get("rules"):
-        raise ValueError("配置文件缺少 rules 段（至少一条规则）")
+    _validate_config(config)
     return config
+
+
+def _mysql_password(db_config: dict[str, Any]) -> str:
+    if "password_env" not in db_config:
+        return db_config.get("password", "")
+    if "password" in db_config:
+        raise ValueError("password_env 和 password 只能配置一个")
+    key = db_config["password_env"]
+    if not isinstance(key, str) or not key.strip() or not os.getenv(key):
+        raise ValueError(f"MySQL 密码环境变量 {key!r} 未设置或为空")
+    return os.environ[key]
 
 
 def connect(db_config: dict[str, Any]):
@@ -75,10 +107,12 @@ def connect(db_config: dict[str, Any]):
         path = db_config.get("path")
         if not path:
             raise ValueError("sqlite 配置需要 path")
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)  # 只读，防误改数据
-        conn.row_factory = sqlite3.Row
+        # as_uri 会转义路径中的 #、% 等 URI 特殊字符。
+        uri = Path(path).resolve().as_uri()
+        conn = sqlite3.connect(f"{uri}?mode=ro", uri=True)
         return conn, "?", f"SQLite: {path}"
     if db_type == "mysql":
+        password = _mysql_password(db_config)
         try:
             import pymysql
             import pymysql.cursors
@@ -86,99 +120,115 @@ def connect(db_config: dict[str, Any]):
             raise RuntimeError(
                 "连接 MySQL 需要 pymysql：pip install fin-data-check[mysql]"
             ) from e
+        host = db_config.get("host", "127.0.0.1")
+        port = int(db_config.get("port", 3306))
         conn = pymysql.connect(
-            host=db_config.get("host", "127.0.0.1"),
-            port=int(db_config.get("port", 3306)),
+            host=host,
+            port=port,
             user=db_config.get("user"),
-            password=db_config.get("password", ""),
+            password=password,
             database=db_config.get("database"),
             charset="utf8mb4",
-            cursorclass=pymysql.cursors.DictCursor,
+            cursorclass=pymysql.cursors.SSCursor,
+            init_command="SET SESSION TRANSACTION READ ONLY",
             connect_timeout=int(db_config.get("connect_timeout", 10)),
         )
-        desc = f"MySQL: {db_config.get('host')}:{db_config.get('port', 3306)}/{db_config.get('database')}"
-        return conn, "%s", desc
+        return conn, "%s", f"MySQL: {host}:{port}/{db_config.get('database')}"
     raise ValueError(f"不支持的数据库类型: {db_type}（支持 sqlite / mysql）")
 
 
-def _adapt_placeholders(sql: str, placeholder: str) -> str:
-    if placeholder == "?":
-        return sql
-    return sql.replace("?", placeholder)
-
-
-def _fetch_dicts(cursor) -> tuple[list[str], list[dict[str, Any]]]:
-    rows = cursor.fetchall()
-    if not rows:
-        cols = [d[0] for d in cursor.description] if cursor.description else []
-        return cols, []
-    first = rows[0]
-    if isinstance(first, dict):
-        return list(first.keys()), rows
-    cols = [d[0] for d in cursor.description]
-    return cols, [dict(zip(cols, row)) for row in rows]
-
-
 def run_checks(config: dict[str, Any], sample_limit: int = 20) -> CheckReport:
+    _validate_config(config)
+    if type(sample_limit) is not int or sample_limit < 0:
+        raise ValueError("sample_limit 必须是非负整数")
     rules = [Rule.from_dict(r) for r in config["rules"]]
+    masks = tuple(c.strip() for c in config.get("mask_columns", []))
+    masked = {c.casefold() for c in masks}
     conn, placeholder, db_desc = connect(config["database"])
-    results: list[RuleResult] = []
-    try:
-        for rule in rules:
-            results.append(_run_rule(conn, placeholder, rule, sample_limit))
-    finally:
-        conn.close()
+    with closing(conn):
+        results = [_run_rule(conn, placeholder, rule, sample_limit, masked) for rule in rules]
     return CheckReport(
         title=str(config.get("title") or "数据校验报告"),
         results=results,
         database_desc=db_desc,
+        mask_columns=masks,
     )
 
 
-def _run_rule(conn, placeholder: str, rule: Rule, sample_limit: int) -> RuleResult:
+def _run_rule(conn, placeholder: str, rule: Rule, limit: int, masked: set[str]) -> RuleResult:
     start = time.perf_counter()
+    result = RuleResult(rule=rule, passed=False)
     try:
         query = RULE_BUILDERS[rule.type](rule)
-        sql = _adapt_placeholders(query.sql, placeholder)
-        cursor = conn.cursor()
-        cursor.execute(sql, query.params)
-        columns, rows = _fetch_dicts(cursor)
+        sql = query.for_mysql() if placeholder == "%s" else query.sql
+        result.sql = sql
+        with closing(conn.cursor()) as cursor:
+            if query.params:
+                cursor.execute(sql, query.params)
+            else:
+                cursor.execute(sql)
+            if not cursor.description:
+                raise ValueError("校验 SQL 必须返回查询结果")
+            result.columns = [col[0] for col in cursor.description]
+            if query.expect_mode:
+                _check_scalar(cursor, result, query, limit, masked)
+            else:
+                _collect_rows(cursor, result, limit, masked)
+        result.passed = result.bad_count == 0
+    except Exception as e:  # 单条规则出错不中断其余校验，不把部分计数当作完整结果。
+        result = RuleResult(rule, False, sql=result.sql, error=f"{type(e).__name__}: {e}")
+    result.duration_ms = (time.perf_counter() - start) * 1000
+    return result
 
-        if rule.type == "regex":
-            pattern = re.compile(str(rule.params["pattern"]))
-            bad = [r for r in rows if not pattern.search(str(r.get(rule.column, "")))]
-            return RuleResult(
-                rule=rule, passed=not bad, bad_count=len(bad),
-                sample_rows=bad[:sample_limit], columns=columns, sql=query.sql,
-                duration_ms=(time.perf_counter() - start) * 1000,
-            )
 
-        if query.expect_mode:
-            actual = None
-            if rows:
-                actual = next(iter(rows[0].values()))
-            ok = _values_equal(actual, query.expect)
-            return RuleResult(
-                rule=rule, passed=ok, bad_count=0 if ok else 1,
-                sample_rows=[] if ok else rows[:sample_limit],
-                columns=columns, sql=query.sql,
-                duration_ms=(time.perf_counter() - start) * 1000,
-                note=f"期望值 {query.expect!r}，实际值 {actual!r}",
-            )
+def _sample(columns, row, masked: set[str]) -> dict[str, Any]:
+    return {
+        col: "****" if col.casefold() in masked and val not in (None, "") else val
+        for col, val in zip(columns, row)
+    }
 
-        return RuleResult(
-            rule=rule, passed=not rows, bad_count=len(rows),
-            sample_rows=rows[:sample_limit], columns=columns, sql=query.sql,
-            duration_ms=(time.perf_counter() - start) * 1000,
-        )
-    except Exception as e:  # 单条规则出错不中断整体校验
-        return RuleResult(
-            rule=rule, passed=False, error=f"{type(e).__name__}: {e}",
-            duration_ms=(time.perf_counter() - start) * 1000,
-        )
+
+def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str]) -> None:
+    rule = result.rule
+    pattern = None
+    if rule.type == "regex":
+        pattern = re.compile(rule.params["pattern"])
+        column = rule.column.rsplit(".", 1)[-1].casefold()
+        index = [name.casefold() for name in result.columns].index(column)
+
+    # 全量计数，只有要展示的样本才转换成字典。
+    while batch := cursor.fetchmany(_BATCH_SIZE):
+        if pattern is not None:
+            batch = [row for row in batch if not pattern.search(str(row[index]))]
+        result.bad_count += len(batch)
+        remaining = limit - len(result.sample_rows)
+        if remaining > 0:
+            result.sample_rows.extend(_sample(result.columns, row, masked) for row in batch[:remaining])
+
+
+def _check_scalar(cursor, result: RuleResult, query: CheckQuery, limit: int, masked: set[str]) -> None:
+    rows = cursor.fetchmany(2)
+    if len(rows) != 1 or len(result.columns) != 1:
+        raise ValueError("custom_sql 配置 expect 时必须恰好返回 1 行 1 列")
+    actual = rows[0][0]
+    result.bad_count = int(not _values_equal(actual, query.expect))
+    if result.columns[0].casefold() in masked:
+        result.note = "期望值与实际值已隐藏"
+    elif limit:
+        result.note = f"期望值 {query.expect!r}，实际值 {actual!r}"
+    if result.bad_count and limit:
+        result.sample_rows.append(_sample(result.columns, rows[0], masked))
 
 
 def _values_equal(actual: Any, expect: Any) -> bool:
-    if isinstance(actual, (int, float)) and isinstance(expect, (int, float)):
-        return abs(float(actual) - float(expect)) < 1e-9
+    if actual is None or expect is None:
+        return actual is expect
+    numbers = (int, float, Decimal)
+    if isinstance(actual, numbers) and isinstance(expect, numbers):
+        if not isinstance(actual, float) and not isinstance(expect, float):
+            return actual == expect
+        if isinstance(actual, bool) or isinstance(expect, bool):
+            return actual == expect
+        # 保留原有浮点误差容限，避免把大整数转为浮点后丢失精度。
+        return abs(Decimal(str(actual)) - Decimal(str(expect))) < Decimal("1e-9")
     return str(actual) == str(expect)

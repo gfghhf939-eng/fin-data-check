@@ -1,13 +1,11 @@
 """校验规则定义与 SQL 生成。
 
-每条规则最终都生成一条「查出不合规行」的 SQL：
-- 查询结果为空（0 行）=> 校验通过
-- 查询结果非空 => 校验失败，结果行就是问题数据样本
-
-这样所有规则的判定逻辑统一，新增规则只需要写一个生成 SQL 的函数。
+多数规则通过 SQL 查出不合规行。正则校验和自定义单值比对
+在 engine 中继续处理查询结果。
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -18,9 +16,21 @@ _IDENT_RE = re.compile(r"^[A-Za-z0-9_\u4e00-\u9fff]+(\.[A-Za-z0-9_\u4e00-\u9fff]
 
 
 def check_ident(name: str, what: str = "标识符") -> str:
-    if not isinstance(name, str) or not _IDENT_RE.match(name):
+    if not isinstance(name, str) or not _IDENT_RE.fullmatch(name):
         raise ValueError(f"非法的{what}: {name!r}（只允许字母、数字、下划线、中文和点）")
     return name
+
+
+def _table(name: str) -> str:
+    """SQLite 和 MySQL 均支持反引号，避免关键字或纯数字被当成表达式。"""
+    return ".".join(f"`{part}`" for part in check_ident(name, "表名").split("."))
+
+
+def _column(name: str, table: str) -> str:
+    prefix, _, column = check_ident(name, "列名").rpartition(".")
+    if prefix and prefix.casefold() != table.split(".")[-1].casefold():
+        raise ValueError(f"列名 {name!r} 与表名 {table!r} 不匹配")
+    return f"`{column}`"
 
 
 @dataclass
@@ -39,13 +49,16 @@ class Rule:
     def from_dict(cls, raw: dict[str, Any]) -> "Rule":
         if not isinstance(raw, dict):
             raise ValueError(f"规则必须是字典，得到: {raw!r}")
+        for key in ("table", "column"):
+            if key in raw and not isinstance(raw[key], str):
+                raise ValueError(f"规则的 {key} 必须是字符串")
         known = {"name", "type", "table", "column", "severity", "description"}
         params = {k: v for k, v in raw.items() if k not in known}
         rule = cls(
             name=str(raw.get("name") or raw.get("type") or "未命名规则"),
             type=str(raw.get("type") or ""),
-            table=str(raw.get("table") or ""),
-            column=str(raw.get("column") or ""),
+            table=raw.get("table", ""),
+            column=raw.get("column", ""),
             params=params,
             severity=str(raw.get("severity") or "error"),
             description=str(raw.get("description") or ""),
@@ -69,6 +82,19 @@ class CheckQuery:
     # custom_sql 期望值模式：sql 返回单值，与 expect 比较，不等则失败
     expect: Any = None
     expect_mode: bool = False
+    _mysql_sql: str = field(default="", repr=False)
+
+    def for_mysql(self) -> str:
+        """返回适用于 PyMySQL 的 SQL。无绑定参数时直接执行原文。"""
+        return self._mysql_sql or self.sql
+
+
+def _bound(template: str, params: list[Any], **clauses: str) -> CheckQuery:
+    # 仅在工具生成的模板里转换占位符和函数。用户的筛选条件最后插入，
+    # 其中的 ? 和 LENGTH(...) 保持原样，% 则按 PyMySQL 参数格式转义。
+    mysql = template.replace("?", "%s").replace("LENGTH(", "CHAR_LENGTH(")
+    escaped = {key: value.replace("%", "%%") for key, value in clauses.items()}
+    return CheckQuery(template.format(**clauses), params, _mysql_sql=mysql.format(**escaped))
 
 
 def _need(rule: Rule, *fields: str) -> None:
@@ -83,29 +109,32 @@ def _param(rule: Rule, key: str) -> Any:
     return rule.params[key]
 
 
-def _where(rule: Rule) -> str:
-    """可选的 where 过滤条件（原样拼入，由配置作者负责）。"""
-    w = rule.params.get("where")
-    return f" AND ({w})" if w else ""
+def _where(rule: Rule, prefix: str = "AND", key: str = "where") -> str:
+    """可选的 SQL 过滤条件，仅用于可信配置。"""
+    if key not in rule.params:
+        return ""
+    condition = rule.params[key]
+    if not isinstance(condition, str) or not condition.strip():
+        raise ValueError(f"规则「{rule.name}」{key} 必须是非空 SQL 字符串")
+    return f" {prefix} ({condition})"
 
 
 def _build_not_null(rule: Rule) -> CheckQuery:
     _need(rule, "table", "column")
-    t, c = check_ident(rule.table, "表名"), check_ident(rule.column, "列名")
-    sql = f"SELECT * FROM {t} WHERE ({c} IS NULL OR {c} = ''){_where(rule)}"
+    t, c = _table(rule.table), _column(rule.column, rule.table)
+    # MySQL 中数值 0 与空字符串比较可能相等。
+    sql = f"SELECT * FROM {t} WHERE ({c} IS NULL OR LENGTH({c}) = 0){_where(rule)}"
     return CheckQuery(sql)
 
 
 def _build_unique(rule: Rule) -> CheckQuery:
     _need(rule, "table")
-    t = check_ident(rule.table, "表名")
-    cols = rule.params.get("columns") or ([rule.column] if rule.column else None)
-    if not cols:
-        raise ValueError(f"规则「{rule.name}」(unique) 需要 column 或 columns")
-    cols = [check_ident(c, "列名") for c in cols]
-    col_list = ", ".join(cols)
-    where = rule.params.get("where")
-    where_sql = f" WHERE ({where})" if where else ""
+    t = _table(rule.table)
+    cols = rule.params.get("columns", [rule.column] if rule.column else [])
+    if not isinstance(cols, list) or not cols or ("columns" in rule.params and rule.column):
+        raise ValueError(f"规则「{rule.name}」(unique) 请指定 column 或非空列表 columns，二选一")
+    col_list = ", ".join(_column(c, rule.table) for c in cols)
+    where_sql = _where(rule, "WHERE")
     sql = (
         f"SELECT {col_list}, COUNT(*) AS dup_count FROM {t}{where_sql} "
         f"GROUP BY {col_list} HAVING COUNT(*) > 1"
@@ -113,86 +142,78 @@ def _build_unique(rule: Rule) -> CheckQuery:
     return CheckQuery(sql)
 
 
-def _build_range(rule: Rule) -> CheckQuery:
+def _number(rule: Rule, key: str, value: Any) -> int | float:
+    """保留整数精度，兼容 YAML 中显式加引号的数值。"""
+    if isinstance(value, str):
+        try:
+            value = int(value) if re.fullmatch(r"[+-]?\d+", value) else float(value)
+        except ValueError:
+            pass
+    if type(value) is int or (type(value) is float and math.isfinite(value)):
+        return value
+    raise ValueError(f"规则「{rule.name}」{key} 必须是有限数值")
+
+
+def _build_bounds(rule: Rule) -> CheckQuery:
     _need(rule, "table", "column")
-    t, c = check_ident(rule.table, "表名"), check_ident(rule.column, "列名")
-    conds, params = [], []
-    if "min" in rule.params:
-        conds.append(f"{c} < ?")
-        params.append(rule.params["min"])
-    if "max" in rule.params:
-        conds.append(f"{c} > ?")
-        params.append(rule.params["max"])
-    if not conds:
-        raise ValueError(f"规则「{rule.name}」(range) 需要 min 和/或 max")
-    sql = f"SELECT * FROM {t} WHERE {c} IS NOT NULL AND ({' OR '.join(conds)}){_where(rule)}"
-    return CheckQuery(sql, params)
+    t, c = _table(rule.table), _column(rule.column, rule.table)
+    length = rule.type == "length"
+    operators = {"min": "<", "max": ">"}
+    if length:
+        operators["exact"] = "<>"
+    bounds = {k: _number(rule, k, rule.params[k]) for k in operators if k in rule.params}
+    if not bounds:
+        raise ValueError(f"规则「{rule.name}」({rule.type}) 需要指定 {' / '.join(operators)}")
+    if length and any(type(n) is not int or n < 0 for n in bounds.values()):
+        raise ValueError(f"规则「{rule.name}」长度必须是非负整数")
+    lo, hi = bounds.get("min", -math.inf), bounds.get("max", math.inf)
+    if lo > hi or ("exact" in bounds and not lo <= bounds["exact"] <= hi):
+        raise ValueError(f"规则「{rule.name}」上下界冲突，请检查 {' / '.join(operators)}")
+    expr = f"LENGTH({c})" if length else c
+    conds = " OR ".join(f"{expr} {operators[key]} ?" for key in bounds)
+    sql = f"SELECT * FROM {t} WHERE {c} IS NOT NULL AND ({conds}){{where}}"
+    return _bound(sql, list(bounds.values()), where=_where(rule))
 
 
 def _build_enum(rule: Rule) -> CheckQuery:
     _need(rule, "table", "column")
-    t, c = check_ident(rule.table, "表名"), check_ident(rule.column, "列名")
+    t, c = _table(rule.table), _column(rule.column, rule.table)
     values = _param(rule, "values")
     if not isinstance(values, list) or not values:
         raise ValueError(f"规则「{rule.name}」(enum) values 必须是非空列表")
+    if any(v is None or (isinstance(v, float) and not math.isfinite(v)) for v in values):
+        raise ValueError(f"规则「{rule.name}」(enum) values 不得含 NULL 或非有限数值")
     placeholders = ", ".join("?" for _ in values)
     sql = (
         f"SELECT * FROM {t} WHERE {c} IS NOT NULL "
-        f"AND {c} NOT IN ({placeholders}){_where(rule)}"
+        f"AND {c} NOT IN ({placeholders}){{where}}"
     )
-    return CheckQuery(sql, list(values))
+    return _bound(sql, list(values), where=_where(rule))
 
 
 def _build_regex(rule: Rule) -> CheckQuery:
-    """正则格式校验：在 Python 侧匹配，兼容所有数据库。
-
-    SQL 查出该列非空的去重值与行标识，引擎逐行用 re 匹配。
-    这里生成取数 SQL，匹配逻辑见 engine._run_regex。
-    """
+    """SQL 查询非空行，引擎逐行用 Python 正则匹配。"""
     _need(rule, "table", "column")
-    t, c = check_ident(rule.table, "表名"), check_ident(rule.column, "列名")
+    t, c = _table(rule.table), _column(rule.column, rule.table)
     pattern = _param(rule, "pattern")
+    if not isinstance(pattern, str):
+        raise ValueError(f"规则「{rule.name}」pattern 必须是字符串")
     re.compile(pattern)  # 提前暴露正则写错
-    where = rule.params.get("where")
-    where_sql = f" AND ({where})" if where else ""
-    sql = f"SELECT * FROM {t} WHERE {c} IS NOT NULL AND {c} <> ''{where_sql}"
+    sql = f"SELECT * FROM {t} WHERE {c} IS NOT NULL AND LENGTH({c}) > 0{_where(rule)}"
     return CheckQuery(sql)
-
-
-def _build_length(rule: Rule) -> CheckQuery:
-    _need(rule, "table", "column")
-    t, c = check_ident(rule.table, "表名"), check_ident(rule.column, "列名")
-    conds, params = [], []
-    if "min" in rule.params:
-        conds.append(f"LENGTH({c}) < ?")
-        params.append(int(rule.params["min"]))
-    if "max" in rule.params:
-        conds.append(f"LENGTH({c}) > ?")
-        params.append(int(rule.params["max"]))
-    if "exact" in rule.params:
-        conds.append(f"LENGTH({c}) <> ?")
-        params.append(int(rule.params["exact"]))
-    if not conds:
-        raise ValueError(f"规则「{rule.name}」(length) 需要 min / max / exact 之一")
-    sql = f"SELECT * FROM {t} WHERE {c} IS NOT NULL AND ({' OR '.join(conds)}){_where(rule)}"
-    return CheckQuery(sql, params)
 
 
 def _build_foreign_key(rule: Rule) -> CheckQuery:
     """外键存在性：本表 column 的值必须在 ref_table.ref_column 中存在。"""
     _need(rule, "table", "column")
-    t, c = check_ident(rule.table, "表名"), check_ident(rule.column, "列名")
-    ref_table = check_ident(str(_param(rule, "ref_table")), "参照表名")
-    ref_column = check_ident(str(_param(rule, "ref_column")), "参照列名")
+    t, c = _table(rule.table), _column(rule.column, rule.table)
+    ref = _param(rule, "ref_table")
+    ref_table = _table(ref)
+    ref_column = _column(_param(rule, "ref_column"), ref)
     sql = (
-        f"SELECT a.* FROM {t} a LEFT JOIN {ref_table} b "
-        f"ON a.{c} = b.{ref_column} "
-        f"WHERE a.{c} IS NOT NULL AND b.{ref_column} IS NULL"
+        f"SELECT a.* FROM {t} a WHERE a.{c} IS NOT NULL{_where(rule)} "
+        f"AND NOT EXISTS (SELECT 1 FROM {ref_table} b WHERE a.{c} = b.{ref_column})"
     )
-    # where 过滤作用于本表时需带别名，单独处理
-    w = rule.params.get("where")
-    if w:
-        sql += f" AND ({w})"
     return CheckQuery(sql)
 
 
@@ -211,38 +232,56 @@ def _build_cross_table_sum(rule: Rule) -> CheckQuery:
     查出对不上的分组（A 有 B 无、B 有 A 无、金额不等都算失败）。
     """
     _need(rule, "table")
-    t = check_ident(rule.table, "表名")
-    group_by = check_ident(str(_param(rule, "group_by")), "分组列名")
-    sum_column = check_ident(str(_param(rule, "sum_column")), "汇总列名")
-    ref_table = check_ident(str(_param(rule, "ref_table")), "参照表名")
-    ref_key = check_ident(str(_param(rule, "ref_key")), "参照键列名")
-    ref_column = check_ident(str(_param(rule, "ref_column")), "参照金额列名")
-    tolerance = float(rule.params.get("tolerance", 0))
-    # 全外连接的便携写法：LEFT JOIN UNION ALL 反向 LEFT JOIN
+    t = _table(rule.table)
+    group_by = _column(_param(rule, "group_by"), rule.table)
+    amount = _column(_param(rule, "sum_column"), rule.table)
+    ref = _param(rule, "ref_table")
+    ref_table = _table(ref)
+    ref_key = _column(_param(rule, "ref_key"), ref)
+    ref_column = _column(_param(rule, "ref_column"), ref)
+    tolerance = _number(rule, "tolerance", rule.params.get("tolerance", 0))
+    if tolerance < 0:
+        raise ValueError(f"规则「{rule.name}」tolerance 不能为负数")
+
+    # 两边先各自筛选，再双向查缺。SUM 默认忽略 NULL，任一明细缺金额时整组标为 NULL。
+    # 汇总键重复时不能随意取其中一个金额，即使各行都恰好等于明细之和。
+    summary = (
+        f"SELECT {ref_key} AS k, COUNT(*) AS n, "
+        f"CASE WHEN COUNT(*) = 1 THEN MAX({ref_column}) END AS balance "
+        f"FROM {ref_table}{{ref_where}} GROUP BY {ref_key}"
+    )
     sql = f"""
-SELECT a.{group_by} AS key_value,
+SELECT a.k AS key_value,
        a.total AS detail_sum,
-       b.{ref_column} AS summary_value,
-       (a.total - COALESCE(b.{ref_column}, 0)) AS diff
-FROM (SELECT {group_by}, SUM({sum_column}) AS total FROM {t} GROUP BY {group_by}) a
-LEFT JOIN {ref_table} b ON a.{group_by} = b.{ref_key}
-WHERE b.{ref_key} IS NULL OR ABS(a.total - b.{ref_column}) > ?
+       b.balance AS summary_value,
+       CASE WHEN b.k IS NULL THEN a.total ELSE a.total - b.balance END AS diff,
+       CASE WHEN b.k IS NULL THEN '缺少汇总'
+            WHEN b.n > 1 THEN '汇总键重复'
+            WHEN a.total IS NULL THEN '明细金额为空'
+            WHEN b.balance IS NULL THEN '汇总金额为空'
+            ELSE '金额不符' END AS issue
+FROM (SELECT {group_by} AS k,
+             CASE WHEN COUNT({amount}) = COUNT(*) THEN SUM({amount}) END AS total
+      FROM {t}{{where}} GROUP BY {group_by}) a
+LEFT JOIN ({summary}) b ON a.k = b.k
+WHERE b.k IS NULL OR a.total IS NULL OR b.balance IS NULL
+   OR a.total < b.balance - ? OR a.total > b.balance + ?
 UNION ALL
-SELECT b.{ref_key} AS key_value,
-       NULL AS detail_sum,
-       b.{ref_column} AS summary_value,
-       (0 - b.{ref_column}) AS diff
-FROM {ref_table} b
-LEFT JOIN (SELECT {group_by} FROM {t} GROUP BY {group_by}) a
-  ON a.{group_by} = b.{ref_key}
-WHERE a.{group_by} IS NULL AND ABS(b.{ref_column}) > ?
+SELECT b.k, NULL, b.balance, -b.balance, '缺少明细'
+FROM ({summary}) b
+LEFT JOIN (SELECT DISTINCT {group_by} AS k FROM {t}{{where}}) a ON a.k = b.k
+WHERE a.k IS NULL
 """.strip()
-    return CheckQuery(sql, [tolerance, tolerance])
+    return _bound(sql, [tolerance, tolerance],
+                  where=_where(rule, "WHERE"), ref_where=_where(rule, "WHERE", "ref_where"))
 
 
 def _build_custom_sql(rule: Rule) -> CheckQuery:
     """自定义 SQL：默认期望 0 行；给了 expect 则期望单值等于 expect。"""
-    sql = str(_param(rule, "sql")).strip().rstrip(";")
+    sql = _param(rule, "sql")
+    if not isinstance(sql, str):
+        raise ValueError(f"规则「{rule.name}」sql 必须是字符串")
+    sql = sql.strip().rstrip(";")
     if not re.match(r"(?is)^\s*(select|with)\b", sql):
         raise ValueError(f"规则「{rule.name}」(custom_sql) 只允许 SELECT 查询")
     if "expect" in rule.params:
@@ -253,10 +292,10 @@ def _build_custom_sql(rule: Rule) -> CheckQuery:
 RULE_BUILDERS: dict[str, Callable[[Rule], CheckQuery]] = {
     "not_null": _build_not_null,
     "unique": _build_unique,
-    "range": _build_range,
+    "range": _build_bounds,
     "enum": _build_enum,
     "regex": _build_regex,
-    "length": _build_length,
+    "length": _build_bounds,
     "foreign_key": _build_foreign_key,
     "cross_table_sum": _build_cross_table_sum,
     "custom_sql": _build_custom_sql,

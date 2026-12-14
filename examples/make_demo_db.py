@@ -9,6 +9,7 @@
 """
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 SCHEMA = """
@@ -75,16 +76,16 @@ BALANCES = [
 
 def main() -> None:
     out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("demo.db")
-    if out.exists():
-        out.unlink()
-    conn = sqlite3.connect(out)
-    conn.executescript(SCHEMA)
-    conn.executemany("INSERT INTO customer VALUES (?,?,?,?,?,?)", CUSTOMERS)
-    conn.executemany("INSERT INTO account VALUES (?,?,?,?)", ACCOUNTS)
-    conn.executemany("INSERT INTO account_flow VALUES (?,?,?)", FLOWS)
-    conn.executemany("INSERT INTO customer_balance VALUES (?,?)", BALANCES)
-    conn.commit()
-    conn.close()
+    try:
+        out.touch(exist_ok=False)
+    except FileExistsError:
+        raise SystemExit(f"文件已存在，未覆盖：{out}。可直接复用演示库，或指定新路径。")
+    with closing(sqlite3.connect(out)) as conn, conn:
+        conn.executescript(SCHEMA)
+        conn.executemany("INSERT INTO customer VALUES (?,?,?,?,?,?)", CUSTOMERS)
+        conn.executemany("INSERT INTO account VALUES (?,?,?,?)", ACCOUNTS)
+        conn.executemany("INSERT INTO account_flow VALUES (?,?,?)", FLOWS)
+        conn.executemany("INSERT INTO customer_balance VALUES (?,?)", BALANCES)
     print(f"演示数据库已生成：{out}（虚构数据，含故意埋入的不合规记录）")
 
 

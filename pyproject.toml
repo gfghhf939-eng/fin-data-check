@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fin-data-check"
-version = "0.1.0"
+version = "0.2.0"
 description = "轻量级中文数据校验工具，面向金融测试人员：YAML 写规则，批量校验，输出 HTML 报告"
 readme = "README.md"
 license = { text = "MIT" }
@@ -20,3 +20,6 @@ fin-data-check = "fin_data_check.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["fin_data_check*"]
+
+[tool.setuptools.package-data]
+fin_data_check = ["report.css", "report.js"]

@@ -6,6 +6,14 @@ dist/
 .venv/
 venv/
 *.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+.env
+*.local.yaml
+reports/
 report.html
 .DS_Store
 .idea/

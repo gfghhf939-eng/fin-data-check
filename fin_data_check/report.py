@@ -1,118 +1,153 @@
-"""HTML 报告生成：标准库拼装，无重型框架依赖。"""
+"""离线 HTML 报告和控制台摘要。所有来自配置与数据库的文本均做 HTML 转义。"""
 from __future__ import annotations
 
-import html
 from datetime import datetime
+from html import escape
+from importlib.resources import files
 
+from . import __version__
 from .engine import CheckReport, RuleResult
 from .rules import RULE_DESCRIPTIONS
 
-_CSS = """
-body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
- margin:0;background:#f5f6f8;color:#1f2328}
-.wrap{max-width:1080px;margin:0 auto;padding:32px 20px 64px}
-h1{font-size:26px;margin:0 0 6px}
-.meta{color:#6a737d;font-size:14px;margin-bottom:24px}
-.cards{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:28px}
-.card{flex:1;min-width:150px;background:#fff;border-radius:12px;padding:18px 20px;
- box-shadow:0 1px 3px rgba(0,0,0,.06)}
-.card .num{font-size:32px;font-weight:700}
-.card .label{color:#6a737d;font-size:14px;margin-top:2px}
-.card.ok .num{color:#1a7f37}.card.bad .num{color:#cf222e}
-.rule{background:#fff;border-radius:12px;padding:18px 20px;margin-bottom:16px;
- box-shadow:0 1px 3px rgba(0,0,0,.06);border-left:5px solid #1a7f37}
-.rule.fail{border-left-color:#cf222e}
-.rule.warn{border-left-color:#bf8700}
-.rule h2{font-size:17px;margin:0 0 4px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.badge{font-size:12px;padding:2px 10px;border-radius:999px;color:#fff;background:#1a7f37}
-.badge.fail{background:#cf222e}.badge.warn{background:#bf8700}
-.tag{font-size:12px;color:#57606a;background:#eef1f4;padding:2px 8px;border-radius:6px}
-.desc{color:#57606a;font-size:14px;margin:4px 0 10px}
-table{border-collapse:collapse;width:100%;font-size:13px;margin-top:10px}
-th,td{border:1px solid #e1e4e8;padding:6px 10px;text-align:left;word-break:break-all}
-th{background:#f6f8fa}
-details{margin-top:10px}summary{cursor:pointer;color:#0969da;font-size:13px}
-pre{background:#f6f8fa;border-radius:8px;padding:12px;overflow-x:auto;font-size:12.5px}
-.err{color:#cf222e;font-size:14px}
-.foot{color:#8b949e;font-size:12px;text-align:center;margin-top:36px}
-"""
+_LABELS = {"pass": "通过", "fail": "失败", "warn": "警告", "error": "执行错误"}
 
 
-def _esc(value) -> str:
-    if value is None:
-        return '<span style="color:#8b949e">NULL</span>'
-    return html.escape(str(value))
-
-
-def _rule_html(result: RuleResult) -> str:
-    rule = result.rule
+def _issue_count(result: RuleResult) -> str:
+    if result.error:
+        return "未完成"
     if result.passed:
-        cls, badge, badge_text = "", "badge", "✓ 通过"
-    elif rule.severity == "warn":
-        cls, badge, badge_text = "warn", "badge warn", "⚠ 警告"
-    else:
-        cls, badge, badge_text = "fail", "badge fail", "✗ 失败"
+        return "0"
+    if result.rule.type in {"unique", "cross_table_sum"}:
+        return f"{result.bad_count:,} 组"
+    if result.rule.type == "custom_sql" and "expect" in result.rule.params:
+        return "1 项"
+    return f"{result.bad_count:,} 行"
 
-    target = rule.table + (f".{rule.column}" if rule.column else "")
+
+def _cell(value) -> str:
+    if value is None:
+        return '<em>NULL</em>'
+    if value == "":
+        return '<em>空字符串</em>'
+    return escape(str(value))
+
+
+def _samples(result: RuleResult) -> str:
+    if not result.sample_rows:
+        return ""
+    cols = result.columns or list(result.sample_rows[0])
+    head = "".join(f'<th scope="col">{escape(c)}</th>' for c in cols)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{_cell(row.get(c))}</td>" for c in cols) + "</tr>"
+        for row in result.sample_rows
+    )
+    shown = len(result.sample_rows)
+    caption = f"问题样本 · 展示 {shown:,} / {result.bad_count:,}"
+    return (f'<div class="scroll"><table><caption>{caption}</caption>'
+            f'<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
+
+
+def _rule_html(result: RuleResult, expanded: bool = False) -> str:
+    rule = result.rule
+    status = result.status
+    target = rule.table
+    if rule.column:
+        target += "." + rule.column.rsplit(".", 1)[-1]
+    elif rule.type == "cross_table_sum":
+        target += " → " + str(rule.params.get("ref_table", ""))
     desc = rule.description or RULE_DESCRIPTIONS.get(rule.type, "")
     parts = [
-        f'<div class="rule {cls}">',
-        f'<h2>{html.escape(rule.name)} <span class="{badge}">{badge_text}</span>'
-        f'<span class="tag">{html.escape(rule.type)}</span>'
-        + (f'<span class="tag">{html.escape(target)}</span>' if target else "")
-        + "</h2>",
-        f'<p class="desc">{html.escape(desc)}'
-        + (f' ｜ 不合规 {result.bad_count} 行' if not result.passed and not result.error else "")
-        + (f' ｜ {html.escape(result.note)}' if result.note else "")
-        + f' ｜ 耗时 {result.duration_ms:.0f} ms</p>',
+        f'<details class="rule {status}" data-status="{status}"{" open" if expanded else ""}>',
+        '<summary class="row">',
+        f'<span class="badge">{_LABELS[status]}</span>',
+        f'<strong>{escape(rule.name)}</strong>',
+        f'<code class="target">{escape(target or rule.type)}</code>',
+        f'<span class="amount">{_issue_count(result)}</span>',
+        f'<span class="duration">{result.duration_ms:.1f} ms</span></summary>',
+        '<div class="detail">',
+        f'<div class="desc"><code>{escape(rule.type)}</code> {escape(desc)}</div>',
     ]
     if result.error:
-        parts.append(f'<p class="err">执行出错：{html.escape(result.error)}</p>')
-    if result.sample_rows:
-        cols = result.columns or list(result.sample_rows[0].keys())
-        head = "".join(f"<th>{html.escape(str(c))}</th>" for c in cols)
-        body = "".join(
-            "<tr>" + "".join(f"<td>{_esc(row.get(c))}</td>" for c in cols) + "</tr>"
-            for row in result.sample_rows
-        )
-        more = ""
-        if result.bad_count > len(result.sample_rows):
-            more = f'<p class="desc">仅展示前 {len(result.sample_rows)} 行，共 {result.bad_count} 行不合规。</p>'
-        parts.append(f"<table><tr>{head}</tr>{body}</table>{more}")
+        parts.append(f'<p class="err">{escape(result.error)}</p>')
+    if result.note:
+        parts.append(f'<p>{escape(result.note)}</p>')
+    parts.append(_samples(result))
     if result.sql:
         parts.append(
-            f"<details><summary>查看校验 SQL</summary>"
-            f"<pre>{html.escape(result.sql)}</pre></details>"
+            '<details class="sql"><summary>查看校验 SQL</summary>'
+            f'<pre>{escape(result.sql)}</pre></details>'
         )
-    parts.append("</div>")
+    parts.append("</div></details>")
     return "\n".join(parts)
 
 
 def render_html(report: CheckReport) -> str:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    rate = f"{report.passed / report.total * 100:.0f}%" if report.total else "-"
-    rules_html = "\n".join(_rule_html(r) for r in report.results)
+    rate = report.passed * 100 / report.total if report.total else 0
+    counts = {"pass": report.passed, "fail": report.error_failed,
+              "warn": report.warn_failed, "error": report.execution_errors}
+    metrics = "".join(
+        f'<div class="stat {status}"><dt>{_LABELS[status]}</dt><dd>{count:,}</dd></div>'
+        for status, count in counts.items()
+    )
+    filters = "".join(
+        f'<button type="button" data-filter="{status}" aria-pressed="false">{label}</button>'
+        for status, label in _LABELS.items()
+    )
+    first = next((r for r in report.results if not r.passed), None)
+    rules = "\n".join(_rule_html(r, expanded=r is first) for r in report.results)
+    mask_note = ""
+    if report.mask_columns:
+        mask_note = "样本脱敏字段 · " + escape(", ".join(report.mask_columns))
+    assets = files("fin_data_check")
+    css = assets.joinpath("report.css").read_text(encoding="utf-8")
+    script = assets.joinpath("report.js").read_text(encoding="utf-8")
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{html.escape(report.title)}</title>
-<style>{_CSS}</style>
+<title>{escape(report.title)}</title>
+<style>{css}</style>
 </head>
 <body>
-<div class="wrap">
-<h1>{html.escape(report.title)}</h1>
-<p class="meta">校验时间：{now} ｜ 数据库：{html.escape(report.database_desc)}</p>
-<div class="cards">
-  <div class="card"><div class="num">{report.total}</div><div class="label">规则总数</div></div>
-  <div class="card ok"><div class="num">{report.passed}</div><div class="label">通过</div></div>
-  <div class="card bad"><div class="num">{report.failed}</div><div class="label">失败</div></div>
-  <div class="card"><div class="num">{rate}</div><div class="label">通过率</div></div>
-</div>
-{rules_html}
-<p class="foot">由 fin-data-check 生成 · 报告中的问题行仅为样本，请以源数据为准</p>
-</div>
+<header><div class="wrap bar">
+  <span class="brand"><svg viewBox="0 0 32 32" aria-hidden="true">
+    <rect width="32" height="32" rx="8" fill="currentColor"/>
+    <path d="M7 19v5m6-9v9m6-5v5M7 11l6-4 6 5 6-7" fill="none" stroke="white"
+          stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>fin-data-check</span>
+  <button type="button" class="js" id="print">打印报告</button>
+</div></header>
+<main class="wrap">
+  <h1>{escape(report.title)}</h1>
+  <div class="meta"><span>{escape(report.database_desc)}</span><time>{now}</time></div>
+  <section class="panel overview" aria-label="校验概览">
+    <div class="rate" style="--rate:{rate:.2f}%"><strong>{rate:.0f}%</strong>通过率</div>
+    <dl><div class="stat total"><dt>规则总数</dt><dd>{report.total:,}</dd></div>{metrics}</dl>
+  </section>
+  <div class="section-title"><h2>规则明细</h2><span>{mask_note}</span></div>
+  <section class="panel" aria-label="规则明细">
+    <div class="tools js">
+      <div class="filters" role="group" aria-label="按状态筛选">
+        <button type="button" data-filter="all" aria-pressed="true">全部</button>{filters}
+      </div>
+      <label class="search"><svg viewBox="0 0 20 20" aria-hidden="true">
+        <circle cx="8" cy="8" r="5.5"/><path d="M12 12l6 6"/></svg>
+        <input type="search" id="search" aria-label="搜索规则、类型或表名" placeholder="搜索规则或表名">
+      </label>
+      <button type="button" id="toggle">全部展开</button>
+    </div>
+    <div class="row headings" aria-hidden="true"><span>状态</span><span>校验规则</span>
+      <span>校验对象</span><span>问题数</span><span>耗时</span></div>
+    {rules}
+    <p id="empty" hidden>没有符合条件的规则，请调整筛选或搜索内容。</p>
+    <div class="end"><span id="shown" aria-live="polite">共 {report.total} 条规则</span>
+      <span>样本仅供定位，以源数据为准</span></div>
+  </section>
+</main>
+<footer>fin-data-check · v{escape(__version__)}</footer>
+<script>{script}</script>
 </body>
 </html>
 """
@@ -122,18 +157,13 @@ def print_summary(report: CheckReport) -> None:
     print(f"\n{report.title}")
     print(f"数据库：{report.database_desc}")
     print("-" * 60)
-    for r in report.results:
-        if r.passed:
-            mark = "✓ 通过"
-        elif r.rule.severity == "warn":
-            mark = "⚠ 警告"
-        else:
-            mark = "✗ 失败"
+    for result in report.results:
         extra = ""
-        if r.error:
-            extra = f"（出错：{r.error}）"
-        elif not r.passed:
-            extra = f"（不合规 {r.bad_count} 行）"
-        print(f"{mark}  {r.rule.name}{extra}")
+        if result.error:
+            extra = f"（{result.error}）"
+        elif not result.passed:
+            extra = f"（不合规 {_issue_count(result)}）"
+        print(f"[{_LABELS[result.status]}] {result.rule.name}{extra}")
     print("-" * 60)
-    print(f"共 {report.total} 条规则：通过 {report.passed}，失败 {report.failed}")
+    print(f"共 {report.total} 条规则：通过 {report.passed}，失败 {report.error_failed}，"
+          f"警告 {report.warn_failed}，执行错误 {report.execution_errors}")

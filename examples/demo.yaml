@@ -4,6 +4,9 @@
 
 title: 演示数据校验报告
 
+# 仅隐藏结果中指定列的值，不改变校验过程。这里保留客户号用于定位。
+mask_columns: [name, id_card, phone]
+
 database:
   type: sqlite
   path: examples/demo.db

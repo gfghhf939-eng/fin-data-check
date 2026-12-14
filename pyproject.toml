@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fin-data-check"
+version = "0.1.0"
+description = "轻量级中文数据校验工具，面向金融测试人员：YAML 写规则，批量校验，输出 HTML 报告"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = ["PyYAML>=5.4"]
+keywords = ["data-quality", "testing", "validation", "数据校验", "金融测试"]
+
+[project.optional-dependencies]
+mysql = ["pymysql>=1.0"]
+
+[project.scripts]
+fin-data-check = "fin_data_check.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["fin_data_check*"]

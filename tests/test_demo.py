@@ -1,8 +1,10 @@
 """演示库与示例 YAML 应始终配套，并只使用虚构数据。"""
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
 
@@ -14,6 +16,21 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 class TestDemo(unittest.TestCase):
+    def test_demo_phone_rule_rejects_unicode_digits_and_trailing_newline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "phones.db"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    CREATE TABLE customer (phone TEXT);
+                    INSERT INTO customer VALUES ('13800138000'), ('1380013800８'),
+                      ('13800138000'||char(10));
+                """)
+            config = demo_config()
+            config["database"]["path"] = str(path)
+            config["rules"] = [rule for rule in config["rules"] if rule.get("column") == "phone"]
+            result = run_checks(config).results[0]
+            self.assertEqual((result.status, result.bad_count), ("fail", 2))
+
     def test_packaged_config_matches_example(self):
         source = EXAMPLES / "demo.yaml"
         packaged = files("fin_data_check").joinpath("demo.yaml")

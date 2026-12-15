@@ -14,6 +14,7 @@ from typing import Any, Callable
 import yaml
 
 from .rules import RULE_BUILDERS, CheckQuery, Rule
+from .sqlite_numbers import register_sqlite_functions
 
 _BATCH_SIZE = 512
 
@@ -129,6 +130,7 @@ def connect(db_config: dict[str, Any]):
         # as_uri 会转义路径中的 #、% 等 URI 特殊字符。
         uri = Path(path).resolve().as_uri()
         conn = sqlite3.connect(f"{uri}?mode=ro", uri=True)
+        register_sqlite_functions(conn)
         return conn, "?", f"SQLite: {path}"
     if db_type == "mysql":
         password = _mysql_password(db_config)
@@ -215,20 +217,37 @@ def _sample(columns, row, masked: set[str]) -> dict[str, Any]:
     }
 
 
+def _regex_matcher(source: str):
+    pattern = re.compile(source)
+    # 两端显式锚定的格式要消费整个字段。转义的 \$ 仍表示美元符号。
+    if not source.startswith("^") or not re.search(r"(?<!\\)(?:\\\\)*\$$", source):
+        return pattern.search
+    if not re.search(r"(?<!\\)(?:\\\\)*\\d", source):
+        return pattern.fullmatch
+
+    def matches(value: str) -> bool:
+        # 数字格式只接受半角十进制数字。保留 \w 等对中文字符的匹配能力。
+        if not value.isascii() and any(ch.isdecimal() and not ch.isascii() for ch in value):
+            return False
+        return pattern.fullmatch(value) is not None
+
+    return matches
+
+
 def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str]) -> None:
     if len(result.columns) != len(set(result.columns)):
         raise ValueError("查询结果列名重复，请用 AS 为同名列指定不同的别名")
     rule = result.rule
-    pattern = None
+    matches = None
     if rule.type == "regex":
-        pattern = re.compile(rule.params["pattern"])
+        matches = _regex_matcher(rule.params["pattern"])
         column = rule.column.rsplit(".", 1)[-1].casefold()
         index = [name.casefold() for name in result.columns].index(column)
 
     # 全量计数，只有要展示的样本才转换成字典。
     while batch := cursor.fetchmany(_BATCH_SIZE):
-        if pattern is not None:
-            batch = [row for row in batch if not pattern.search(str(row[index]))]
+        if matches is not None:
+            batch = [row for row in batch if not matches(str(row[index]))]
         result.bad_count += len(batch)
         remaining = limit - len(result.sample_rows)
         if remaining > 0:

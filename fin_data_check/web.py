@@ -260,6 +260,11 @@ class _Handler(BaseHTTPRequestHandler):
         if code == 501:
             code, message = 405, "不支持该请求方法"
         self._send(code, json.dumps({"error": message or "请求无效"}).encode())
+        if self.command == "POST" and code in (403, 413, 415):
+            # 先返回错误，再丢弃一小段未读正文。Windows 在正文到达前关连接会重置响应。
+            # 只读一次，不按被拒绝的 Content-Length 分配内存或等待完整上传。
+            self.connection.settimeout(0.1)
+            self.rfile.read1(65536)
 
     def _local(self) -> bool:
         port = self.server.server_port

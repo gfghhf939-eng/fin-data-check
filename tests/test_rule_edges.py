@@ -3,6 +3,7 @@ import sqlite3
 import unittest
 
 from fin_data_check.rules import RULE_BUILDERS, Rule
+from fin_data_check.sqlite_numbers import register_sqlite_functions
 
 
 def build(**config):
@@ -18,6 +19,7 @@ class TestRuleQueries(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
+        register_sqlite_functions(self.db)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             CREATE TABLE detail (id TEXT, amount REAL, status TEXT DEFAULT '正常');
@@ -100,6 +102,13 @@ class TestRuleQueries(unittest.TestCase):
 
 
 class TestRuleBuilders(unittest.TestCase):
+    def test_mysql_numeric_queries_are_independent_of_sqlite_functions(self):
+        for query in (build(type="range", table="detail", column="amount", min=0, max=10),
+                      build(**RECONCILE, tolerance="0.01")):
+            mysql = query.for_mysql() % tuple(query.params)
+            self.assertNotIn("fdc_", mysql)
+            self.assertNotIn("?", mysql)
+
     def test_reject_invalid_parameters(self):
         invalid = [
             dict(type="unique", columns="ab"), dict(type="unique", columns=[]),

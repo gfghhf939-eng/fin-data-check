@@ -68,6 +68,30 @@ class WebTest(unittest.TestCase):
                 self.request("/api/demo", {}, 403, **headers)
         self.request("/api/demo", {}, 415, **{"Content-Type": "text/plain"})
 
+    def test_sqlite_bad_amounts_and_commented_query(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "flow.db"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    CREATE TABLE flow (id TEXT, [金额（元）] TEXT);
+                    INSERT INTO flow VALUES ('A','abc'),('B','0.1'),('B','0.2');
+                    CREATE TABLE totals (id TEXT, balance TEXT);
+                    INSERT INTO totals VALUES ('A','0'), ('B','0.29');
+                """)
+            raw = base64.b64encode(path.read_bytes()).decode()
+        uploaded = self.request("/api/database", {"name": "flow.db", "data": raw})
+        rules = [
+            dict(type="range", table="flow", column="金额（元）", min=0),
+            dict(type="cross_table_sum", table="flow", group_by="id", sum_column="金额（元）",
+                 ref_table="totals", ref_key="id", ref_column="balance", tolerance=0.01),
+            dict(type="custom_sql", sql="-- 核对行数\n SELECT COUNT(*) FROM flow", expect=3),
+        ]
+        result = self.request("/api/check", {"id": uploaded["id"], "config": {"rules": rules}})
+        self.assertEqual([(r["status"], r["bad_count"]) for r in result["results"]],
+                         [("fail", 1), ("fail", 1), ("pass", 0)])
+        self.assertEqual(result["results"][1]["sample_rows"][0]["key_value"], "A")
+        self.assertIn("明细金额非数字", result["html"])
+
     def test_demo_and_report(self):
         demo = self.request("/api/demo", {})
         self.assertEqual(demo["name"], "demo.db")

@@ -134,12 +134,12 @@ export function createEditor(container, tables, rule) {
     advanced.replaceChildren();
     if (type === "custom_sql") {
       field("sql", "查询语句", { wide: true, rows: 4, placeholder: "SELECT COUNT(*) FROM customer",
-        hint: "仅支持 SELECT 或 WITH 开头的只读查询。" });
+        hint: "支持 SELECT 或 WITH 只读查询，开头可写 -- 或 /* … */ 注释。" });
       field("expect", "期望值（可选）", { wide: true, placeholder: "留空时要求查询返回 0 行",
         hint: '填写后查询须返回单个值。例如 8、null 或 "正常"。数字文本请加英文双引号。' });
     } else if (sum) {
       tableFields("table", "明细表", [["group_by", "明细分组列"], ["sum_column", "明细金额列"]]);
-      field("tolerance", "允许误差", { number: "positive", placeholder: "0" });
+      field("tolerance", "允许误差（含）", { number: "positive", placeholder: "0" });
       tableFields("ref_table", "汇总表", [["ref_key", "汇总键列"], ["ref_column", "汇总金额列"]]);
     } else {
       const col = type === "unique" ? ["columns", "唯一列或列组合"] : ["column", "校验列"];
@@ -155,7 +155,7 @@ export function createEditor(container, tables, rule) {
       if (type === "enum") field("values", "允许的值", { wide: true, rows: 2,
         placeholder: "正常，冻结，销户", hint: "文本用逗号或换行分隔。数字请用 JSON 数组，例如 [1, 2, 3]。" });
       if (type === "regex") field("pattern", "正则表达式", { wide: true, rows: 2,
-        placeholder: "^1[3-9]\\d{9}$", hint: "使用 Python 正则语法，空值会跳过。" });
+        placeholder: "^1[3-9][0-9]{9}\\Z", hint: "手机号请用 [0-9] 匹配半角数字，用 \\Z 限定结尾。空值会跳过。" });
     }
     const extra = { parent: advanced, wide: true, rows: 2 };
     field("description", "规则说明", { ...extra, placeholder: "在报告中说明校验目的或处理建议" });
@@ -193,9 +193,11 @@ export function createEditor(container, tables, rule) {
         if (input.validity.badInput) throw new Error("请填写有效的数字。");
         if (!value) continue;
         const n = input.valueAsNumber;
-        if (!validScalar(n)) throw new Error("数字超出可精确表示的范围。");
+        const decimal = type === "range" || key === "tolerance";
+        if (!Number.isFinite(n) || (!decimal && !validScalar(n))) throw new Error("数字超出可精确表示的范围。");
         if (!input.validity.valid) throw new Error(key === "tolerance" ? "允许误差不能为负数。" : "长度必须是非负整数。");
-        result[key] = n;
+        // 浏览器可能把略小于 0.01 的输入舍入为 0.01。保留原文交给引擎做精确比较。
+        result[key] = decimal && (String(n) !== value || !validScalar(n)) ? value : n;
       } else if (["description", "where", "ref_where"].includes(key)) {
         if (value) result[key] = value;
       } else if (key === "columns") {
@@ -216,10 +218,11 @@ export function createEditor(container, tables, rule) {
     if (type === "range" || type === "length") {
       const { min, max, exact } = result;
       if (min == null && max == null && exact == null) throw new Error("请至少填写一项范围限制。");
-      if (min > max || exact < min || exact > max) throw new Error("请检查上下限与固定长度是否冲突。");
+      if (Number(min) > Number(max) || exact < min || exact > max) throw new Error("请检查上下限与固定长度是否冲突。");
     }
-    if (type === "custom_sql" && !/^(select|with)\b/i.test(result.sql)) {
-      throw new Error("查询语句请以 SELECT 或 WITH 开头。");
+    if (type === "custom_sql") {
+      const query = result.sql.replace(/^(?:(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)\s*)+/, "");
+      if (!/^(select|with)\b/i.test(query)) throw new Error("注释后请填写 SELECT 或 WITH 查询。");
     }
     return result;
   };

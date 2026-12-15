@@ -46,6 +46,14 @@ class TestCli(unittest.TestCase):
         self.assertIn("核对记录", self.output.read_text(encoding="utf-8"))
         self.assertIn("核对记录", self.stdout.getvalue())
 
+    def test_invalid_numeric_rows_have_data_exit_code_even_without_samples(self):
+        config = {"database": {"path": str(self.db)}, "rules": [
+            {"type": "range", "table": "items", "column": "label", "min": 0},
+        ]}
+        self.config.write_text(yaml.safe_dump(config), encoding="utf-8")
+        self.assertEqual(self.invoke("--sample", "0"), 1)
+        self.assertNotIn("example-row-", self.output.read_text(encoding="utf-8"))
+
     def test_sample_limit_and_zero(self):
         self.configure("SELECT label FROM items ORDER BY label")
         self.assertEqual(self.invoke("--sample", "1"), 1)

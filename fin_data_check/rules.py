@@ -8,16 +8,20 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Callable
 
+from .sqlite_numbers import decimal_value, sql_number
+
 # 标识符（表名/列名）白名单校验，防止配置里混入 SQL 注入。
-# 允许：字母、数字、下划线、点（schema.table）、中文。
-_IDENT_RE = re.compile(r"^[A-Za-z0-9_\u4e00-\u9fff]+(\.[A-Za-z0-9_\u4e00-\u9fff]+)?$")
+_IDENT_PART = r"[A-Za-z0-9_\u4e00-\u9fff（）]+"
+_IDENT_RE = re.compile(rf"{_IDENT_PART}(?:\.{_IDENT_PART})?")
+_SQL_COMMENT = re.compile(r"(?:--[^\n]*(?:\n|$)|/\*.*?\*/)\s*", re.DOTALL)
 
 
 def check_ident(name: str, what: str = "标识符") -> str:
     if not isinstance(name, str) or not _IDENT_RE.fullmatch(name):
-        raise ValueError(f"非法的{what}: {name!r}（只允许字母、数字、下划线、中文和点）")
+        raise ValueError(f"非法的{what}: {name!r}（只允许字母、数字、下划线、中文、全角括号和点）")
     return name
 
 
@@ -89,10 +93,10 @@ class CheckQuery:
         return self._mysql_sql or self.sql
 
 
-def _bound(template: str, params: list[Any], **clauses: str) -> CheckQuery:
+def _bound(template: str, params: list[Any], *, mysql_template: str = "", **clauses: str) -> CheckQuery:
     # 仅在工具生成的模板里转换占位符和函数。用户的筛选条件最后插入，
     # 其中的 ? 和 LENGTH(...) 保持原样，% 则按 PyMySQL 参数格式转义。
-    mysql = template.replace("?", "%s").replace("LENGTH(", "CHAR_LENGTH(")
+    mysql = (mysql_template or template).replace("?", "%s").replace("LENGTH(", "CHAR_LENGTH(")
     escaped = {key: value.replace("%", "%%") for key, value in clauses.items()}
     return CheckQuery(template.format(**clauses), params, _mysql_sql=mysql.format(**escaped))
 
@@ -142,16 +146,11 @@ def _build_unique(rule: Rule) -> CheckQuery:
     return CheckQuery(sql)
 
 
-def _number(rule: Rule, key: str, value: Any) -> int | float:
-    """保留整数精度，兼容 YAML 中显式加引号的数值。"""
-    if isinstance(value, str):
-        try:
-            value = int(value) if re.fullmatch(r"[+-]?\d+", value) else float(value)
-        except ValueError:
-            pass
-    if type(value) is int or (type(value) is float and math.isfinite(value)):
-        return value
-    raise ValueError(f"规则「{rule.name}」{key} 必须是有限数值")
+def _number(rule: Rule, key: str, value: Any) -> Decimal:
+    number = decimal_value(value)
+    if number is None:
+        raise ValueError(f"规则「{rule.name}」{key} 必须是有限数值")
+    return number
 
 
 def _build_bounds(rule: Rule) -> CheckQuery:
@@ -164,7 +163,7 @@ def _build_bounds(rule: Rule) -> CheckQuery:
     bounds = {k: _number(rule, k, rule.params[k]) for k in operators if k in rule.params}
     if not bounds:
         raise ValueError(f"规则「{rule.name}」({rule.type}) 需要指定 {' / '.join(operators)}")
-    if length and any(type(n) is not int or n < 0 for n in bounds.values()):
+    if length and any(n.as_tuple().exponent != 0 or n < 0 for n in bounds.values()):
         raise ValueError(f"规则「{rule.name}」长度必须是非负整数")
     lo, hi = bounds.get("min", -math.inf), bounds.get("max", math.inf)
     if lo > hi or ("exact" in bounds and not lo <= bounds["exact"] <= hi):
@@ -172,7 +171,17 @@ def _build_bounds(rule: Rule) -> CheckQuery:
     expr = f"LENGTH({c})" if length else c
     conds = " OR ".join(f"{expr} {operators[key]} ?" for key in bounds)
     sql = f"SELECT * FROM {t} WHERE {c} IS NOT NULL AND ({conds}){{where}}"
-    return _bound(sql, list(bounds.values()), where=_where(rule))
+    params = [sql_number(n) for n in bounds.values()]
+    if length:
+        return _bound(sql, params, where=_where(rule))
+    # SQLite 列的类型亲和性可能触发字典序比较。只把未配置的边界写成 NULL。
+    lower = "?" if "min" in bounds else "NULL"
+    upper = "?" if "max" in bounds else "NULL"
+    sqlite_sql = (
+        f"SELECT * FROM {t} WHERE {c} IS NOT NULL "
+        f"AND fdc_outside({c}, {lower}, {upper}){{where}}"
+    )
+    return _bound(sqlite_sql, params, mysql_template=sql, where=_where(rule))
 
 
 def _build_enum(rule: Rule) -> CheckQuery:
@@ -243,36 +252,48 @@ def _build_cross_table_sum(rule: Rule) -> CheckQuery:
     if tolerance < 0:
         raise ValueError(f"规则「{rule.name}」tolerance 不能为负数")
 
-    # 两边先各自筛选，再双向查缺。SUM 默认忽略 NULL，任一明细缺金额时整组标为 NULL。
-    # 汇总键重复时不能随意取其中一个金额，即使各行都恰好等于明细之和。
-    summary = (
-        f"SELECT {ref_key} AS k, COUNT(*) AS n, "
-        f"CASE WHEN COUNT(*) = 1 THEN MAX({ref_column}) END AS balance "
-        f"FROM {ref_table}{{ref_where}} GROUP BY {ref_key}"
-    )
-    sql = f"""
+    def statement(*, sqlite: bool) -> str:
+        # SQLite 两侧都用同一聚合器验证金额。COUNT 区分缺失与无法解析的值。
+        # 汇总键重复时不能随意取其中一个金额，即使各行都恰好等于明细之和。
+        total = f"fdc_sum({amount})" if sqlite else f"SUM({amount})"
+        balance = f"fdc_sum({ref_column})" if sqlite else f"MAX({ref_column})"
+        summary = (
+            f"SELECT {ref_key} AS k, COUNT(*) AS n, COUNT({ref_column}) AS amounts, "
+            f"CASE WHEN COUNT(*) = 1 THEN {balance} END AS balance "
+            f"FROM {ref_table}{{ref_where}} GROUP BY {ref_key}"
+        )
+        diff = "fdc_diff(a.total, b.balance)" if sqlite else "a.total - b.balance"
+        missing = "fdc_diff(0, b.balance)" if sqlite else "-b.balance"
+        outside = (f"fdc_outside({diff}, ?, ?)" if sqlite else
+                   "a.total < b.balance + ? OR a.total > b.balance + ?")
+        return f"""
 SELECT a.k AS key_value,
        a.total AS detail_sum,
        b.balance AS summary_value,
-       CASE WHEN b.k IS NULL THEN a.total ELSE a.total - b.balance END AS diff,
+       CASE WHEN b.k IS NULL THEN a.total ELSE {diff} END AS diff,
        CASE WHEN b.k IS NULL THEN '缺少汇总'
             WHEN b.n > 1 THEN '汇总键重复'
-            WHEN a.total IS NULL THEN '明细金额为空'
-            WHEN b.balance IS NULL THEN '汇总金额为空'
+            WHEN a.has_null THEN '明细金额为空'
+            WHEN b.amounts = 0 THEN '汇总金额为空'
+            WHEN a.total IS NULL THEN '明细金额非数字'
+            WHEN b.balance IS NULL THEN '汇总金额非数字'
             ELSE '金额不符' END AS issue
 FROM (SELECT {group_by} AS k,
-             CASE WHEN COUNT({amount}) = COUNT(*) THEN SUM({amount}) END AS total
+             COUNT({amount}) < COUNT(*) AS has_null,
+             CASE WHEN COUNT({amount}) = COUNT(*) THEN {total} END AS total
       FROM {t}{{where}} GROUP BY {group_by}) a
 LEFT JOIN ({summary}) b ON a.k = b.k
 WHERE b.k IS NULL OR a.total IS NULL OR b.balance IS NULL
-   OR a.total < b.balance - ? OR a.total > b.balance + ?
+   OR {outside}
 UNION ALL
-SELECT b.k, NULL, b.balance, -b.balance, '缺少明细'
+SELECT b.k, NULL, b.balance, {missing}, '缺少明细'
 FROM ({summary}) b
 LEFT JOIN (SELECT DISTINCT {group_by} AS k FROM {t}{{where}}) a ON a.k = b.k
 WHERE a.k IS NULL
 """.strip()
-    return _bound(sql, [tolerance, tolerance],
+
+    limits = [sql_number(tolerance.copy_negate()), sql_number(tolerance)]
+    return _bound(statement(sqlite=True), limits, mysql_template=statement(sqlite=False),
                   where=_where(rule, "WHERE"), ref_where=_where(rule, "WHERE", "ref_where"))
 
 
@@ -281,8 +302,13 @@ def _build_custom_sql(rule: Rule) -> CheckQuery:
     sql = _param(rule, "sql")
     if not isinstance(sql, str):
         raise ValueError(f"规则「{rule.name}」sql 必须是字符串")
+    # 只跳过开头的完整注释，保留字符串字面量及查询内部原文。
     sql = sql.strip().rstrip(";")
-    if not re.match(r"(?is)^\s*(select|with)\b", sql):
+    start = 0
+    while comment := _SQL_COMMENT.match(sql, start):
+        start = comment.end()
+    sql = sql[start:]
+    if not re.match(r"(?i)^(select|with)\b", sql):
         raise ValueError(f"规则「{rule.name}」(custom_sql) 只允许 SELECT 查询")
     if "expect" in rule.params:
         return CheckQuery(sql, expect=rule.params["expect"], expect_mode=True)

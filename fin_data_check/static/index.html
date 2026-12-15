@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>数据校验工作台 · fin-data-check</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap top">
+    <a class="brand" href="#home" aria-label="fin-data-check 工作台">
+      <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
+        <rect width="34" height="34" rx="10" fill="#096952"/>
+        <path d="M8 12l9-5 9 5-9 5z" fill="#9bf0c4"/>
+        <path d="M8 17l9 5 9-5M8 22l9 5 9-5" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </svg>fin-data-check
+    </a>
+    <nav aria-label="主导航">
+      <a href="#home">校验概览</a><a href="#rules">规则配置</a><a href="#source">数据源</a>
+    </nav>
+    <span class="connection"><i></i>本地运行</span>
+    <button class="plain help" data-action="help"><span data-icon="help"></span>使用帮助</button>
+  </div>
+</header>
+<main class="wrap">
+  <div id="message" hidden role="alert"></div>
+  <div class="page-head">
+    <div>
+      <div class="title-row"><h1 id="title">数据校验工作台</h1><span id="demoTag" class="tag">演示数据</span></div>
+      <div id="meta" class="meta" aria-live="polite">正在准备演示数据…</div>
+    </div>
+    <div class="actions" id="actions"></div>
+  </div>
+  <section class="panel overview" id="overview" aria-label="校验统计" hidden></section>
+  <section class="panel list" id="list" hidden>
+    <div class="toolbar">
+      <div id="filters" class="filters" role="group" aria-label="结果筛选"></div>
+      <div class="controls">
+        <label class="search"><span data-icon="search"></span><input type="search" id="search" placeholder="搜索规则或字段" aria-label="搜索规则、类型或字段"></label>
+        <select id="table" aria-label="按数据表筛选"><option value="">全部数据表</option></select>
+      </div>
+    </div>
+    <div id="rows"></div>
+    <div class="end" id="count" aria-live="polite"></div>
+  </section>
+  <section id="source" hidden>
+    <div class="source-grid">
+      <div class="panel picker">
+        <h2>切换数据库</h2>
+        <button class="dropzone" id="drop" data-action="upload">
+          <span data-icon="upload"></span><strong>点击选择或拖入 SQLite 文件</strong>
+          <small>.db / .sqlite / .sqlite3 · 最大 32 MiB</small>
+        </button>
+        <p>数据库副本只保存在本机临时目录。请选择已保存、已关闭的独立 SQLite 文件，确保最新数据已写入主文件。</p>
+        <button class="btn" data-action="demo"><span data-icon="reset"></span>载入演示库和示例规则</button>
+      </div>
+      <div class="panel schema">
+        <h2>数据表与字段</h2>
+        <div id="schema"></div>
+      </div>
+    </div>
+  </section>
+  <noscript>请启用 JavaScript 后使用工作台。</noscript>
+</main>
+<footer class="wrap"><span data-icon="shield"></span><span id="foot">本机只读校验</span></footer>
+<input type="file" id="dbFile" accept=".db,.sqlite,.sqlite3,application/vnd.sqlite3" hidden>
+<input type="file" id="yamlFile" accept=".yaml,.yml" hidden>
+<dialog id="dialog" aria-labelledby="dialogTitle">
+  <div class="modal-head"><h2 id="dialogTitle"></h2>
+    <button type="button" class="icon" data-action="close" aria-label="关闭"><span data-icon="close"></span></button>
+  </div>
+  <form id="form">
+    <div class="modal-body">
+      <div id="fields"></div>
+      <div id="validation" role="alert" hidden></div>
+    </div>
+    <div class="modal-foot" id="modalActions"></div>
+  </form>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

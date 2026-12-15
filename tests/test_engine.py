@@ -54,6 +54,15 @@ class TestEngine(unittest.TestCase):
         result = self.check({"type": "not_null", "table": "items", "column": "code"}, masks=["CODE"])
         self.assertEqual(result.sample_rows, [{"id": 6, "code": None}])
 
+    def test_duplicate_query_columns_require_aliases(self):
+        query = "SELECT a.id, b.id{} FROM items a, items b WHERE a.id=1 AND b.id=2"
+        result = self.check({"type": "custom_sql", "sql": query.format("")})
+        self.assertEqual(result.status, "error")
+        self.assertIn("AS", result.error)
+        self.assertEqual(result.sample_rows, [])
+        aliased = self.check({"type": "custom_sql", "sql": query.format(" AS other_id")})
+        self.assertEqual(aliased.sample_rows, [{"id": 1, "other_id": 2}])
+
     def test_expect_requires_one_cell(self):
         for sql in ("SELECT NULL WHERE 0", "SELECT NULL UNION ALL SELECT 1", "SELECT NULL, 1"):
             with self.subTest(sql=sql):
@@ -81,6 +90,24 @@ class TestEngine(unittest.TestCase):
                 self.assertNotIn("OK", result.note)
                 self.assertNotIn("bad", result.note)
                 self.assertNotIn("bad", str(result.sample_rows))
+
+
+class TestConfigYaml(unittest.TestCase):
+    def test_duplicate_keys_and_explicit_merge_override(self):
+        source = """database: {path: items.db}
+base: &base {type: unique, table: items, column: id}
+rules:
+  - <<: *base
+    column: code
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rules.yaml"
+            path.write_text(source, encoding="utf-8")
+            rule = engine.load_config(path)["rules"][0]
+            self.assertEqual(rule, {"type": "unique", "table": "items", "column": "code"})
+            path.write_text(source + "    column: id\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "第 6 行.*column"):
+                engine.load_config(path)
 
 
 class TestMySQL(unittest.TestCase):

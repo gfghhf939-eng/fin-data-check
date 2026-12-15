@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fin-data-check"
-version = "0.2.0"
-description = "轻量级中文数据校验工具，面向金融测试人员：YAML 写规则，批量校验，输出 HTML 报告"
+version = "0.3.0"
+description = "金融数据校验工具，支持本地 Web 界面、YAML 规则、跨表对账和离线 HTML 报告"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -22,4 +22,4 @@ fin-data-check = "fin_data_check.cli:main"
 include = ["fin_data_check*"]
 
 [tool.setuptools.package-data]
-fin_data_check = ["report.css", "report.js"]
+fin_data_check = ["report.css", "report.js", "demo.yaml", "static/*.html", "static/*.css", "static/*.js"]

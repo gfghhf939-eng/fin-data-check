@@ -1,0 +1,347 @@
+"""仅供本机浏览器使用的 SQLite 校验服务。所有数据库都是临时副本。"""
+from __future__ import annotations
+
+import base64
+import json
+import math
+import secrets
+import sqlite3
+import threading
+import time
+import webbrowser
+from collections import OrderedDict
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import yaml
+
+from .demo import create_demo, demo_config
+from .engine import load_yaml, run_checks
+from .report import render_html
+from .rules import Rule
+
+_MIB = 1024 * 1024
+_MAX_DB = 32 * _MIB
+_MAX_DATABASES = 5
+_ASSETS = {
+    "/": ("index.html", "text/html"),
+    "/static/style.css": ("style.css", "text/css"),
+    "/static/app.js": ("app.js", "text/javascript"),
+    "/static/editor.js": ("editor.js", "text/javascript"),
+}
+
+
+class _RequestError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def _filename(name: str) -> str:
+    if (not isinstance(name, str) or not name.strip() or len(name) > 255 or
+            name in (".", "..") or not name.isprintable() or any(c in name for c in "/\\:")):
+        raise ValueError("请提供数据库文件名，不要包含路径")
+    return name
+
+
+def _config(raw: dict) -> dict:
+    """只传递页面可编辑的字段，永不采用导入配置中的连接信息。"""
+    if not isinstance(raw, dict):
+        raise ValueError("配置应为包含 rules 的映射")
+    rules = raw.get("rules")
+    if not isinstance(rules, list) or not 1 <= len(rules) <= 200:
+        raise ValueError("请配置 1 至 200 条规则")
+    for rule in rules:
+        Rule.from_dict(rule)
+        for key in ("name", "type", "description", "ref_table", "ref_column",
+                    "group_by", "sum_column", "ref_key"):
+            if key in rule and not isinstance(rule[key], str):
+                raise ValueError(f"规则的 {key} 必须是字符串")
+        columns = rule.get("columns", [])
+        if not isinstance(columns, list) or not all(isinstance(c, str) for c in columns):
+            raise ValueError("规则的 columns 必须是列名列表")
+    masks = raw.get("mask_columns", [])
+    if not isinstance(masks, list) or any(not isinstance(c, str) or not c.strip() for c in masks):
+        raise ValueError("mask_columns 必须是列名列表")
+    return {"title": str(raw.get("title") or "数据校验报告"), "mask_columns": masks, "rules": rules}
+
+
+def _check_numbers(value) -> None:
+    if isinstance(value, (dict, list)):
+        for child in value.values() if isinstance(value, dict) else value:
+            _check_numbers(child)
+    elif isinstance(value, (int, float)) and abs(value) >= 2**53:
+        raise ValueError("配置中的数值超出浏览器安全整数范围，请使用命令行 CLI 运行原 YAML")
+
+
+def _parse(source: str) -> dict:
+    if not isinstance(source, str):
+        raise ValueError("请提供 YAML 文本")
+    try:
+        # 避免递归别名或少量别名在转换为 JSON 时展开为巨量内容。
+        if any(isinstance(event, yaml.AliasEvent) for event in yaml.parse(source, Loader=yaml.SafeLoader)):
+            raise ValueError("网页导入不支持 YAML 别名，请先展开规则")
+        config = _config(load_yaml(source))
+        _check_numbers(config)
+        return config
+    except yaml.YAMLError as e:
+        mark = getattr(e, "problem_mark", None)
+        where = f"（第 {mark.line + 1} 行，第 {mark.column + 1} 列）" if mark else ""
+        raise ValueError(f"YAML 格式错误{where}，请检查缩进和引号") from e
+
+
+def _tables(path: Path) -> tuple[dict, list[str]]:
+    tables, warnings = {}, []
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema = OFF")
+        names = db.execute(
+            "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') "
+            "AND name NOT GLOB 'sqlite_*' ORDER BY name"
+        )
+        for name, kind in names:
+            try:
+                fields = db.execute("SELECT name FROM pragma_table_info(?)", (name,))
+                tables[name] = [col for col, in fields]
+            except sqlite3.OperationalError:
+                if kind != "view":
+                    raise
+                warnings.append(f"无法读取视图「{name}」的字段，已跳过该视图。")
+    return tables, warnings
+
+
+def _prepare(db: sqlite3.Connection) -> None:
+    db.execute("PRAGMA query_only = ON")
+    db.execute("PRAGMA trusted_schema = OFF")
+    if hasattr(db, "setlimit"):  # Python 3.11+
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * _MIB)
+    deadline = time.monotonic() + 30
+    db.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
+
+    def authorize(action, *args):
+        # 不允许通过自定义查询枚举临时文件路径、附加其他数据库。
+        if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_PRAGMA):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    db.set_authorizer(authorize)
+
+
+def _cell(value):
+    if isinstance(value, bytes):
+        return f"[BLOB · {len(value)} 字节]"
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, int) and abs(value) >= 2**53:
+        return str(value)  # 避免浏览器将大整数舍入
+    if isinstance(value, str) and len(value) > 4096:
+        return value[:4096] + "…（已截断）"
+    return value
+
+
+def _check(body: dict, path: Path, name: str) -> dict:
+    sample = body.get("sample", 20)
+    if type(sample) is not int or not 0 <= sample <= 100:
+        raise ValueError("每条规则的样本数必须是 0 至 100 的整数")
+    config = _config(body.get("config"))
+    config["database"] = {"type": "sqlite", "path": str(path)}
+    report = run_checks(config, sample_limit=sample, prepare_connection=_prepare)
+    report.database_desc = f"SQLite: {name}"
+    results = []
+    for r in report.results:
+        if r.error == "OperationalError: interrupted":
+            r.error = "已超过网页校验时间限制，请缩小查询范围或使用命令行运行"
+        r.sample_rows = [{k: _cell(v) for k, v in row.items()} for row in r.sample_rows]
+        r.note = _cell(r.note)
+        results.append({
+            "name": r.rule.name, "type": r.rule.type, "table": r.rule.table,
+            "status": r.status, "bad_count": r.bad_count, "columns": r.columns,
+            "sample_rows": r.sample_rows, "sql": r.sql, "note": r.note,
+            "error": r.error, "duration_ms": r.duration_ms,
+        })
+    return {"html": render_html(report), "results": results}
+
+
+class _Server(ThreadingHTTPServer):
+    def __init__(self, port: int):
+        self.lock = threading.Lock()
+        self.databases = OrderedDict()
+        super().__init__(("127.0.0.1", port), _Handler)
+
+    def server_close(self):
+        super().server_close()
+        with self.lock:
+            while self.databases:
+                self._evict()
+
+    def _evict(self):
+        _, (directory, _) = self.databases.popitem(last=False)
+        directory.cleanup()
+
+    def _load(self, name: str, data: bytes | None = None) -> dict:
+        directory = TemporaryDirectory(prefix="fin-data-check-")
+        path = Path(directory.name) / "data.db"
+        try:
+            if data is None:
+                create_demo(path)
+            else:
+                path.write_bytes(data)
+            tables, warnings = _tables(path)
+        except Exception:
+            directory.cleanup()
+            raise
+        token = secrets.token_urlsafe(24)
+        self.databases[token] = (directory, name)
+        if len(self.databases) > _MAX_DATABASES:
+            self._evict()
+        return {"id": token, "name": name, "tables": tables, "warnings": warnings}
+
+    def dispatch(self, route: str, body: dict) -> dict:
+        if route == "/api/demo":
+            return {**self._load("demo.db"), "config": _config(demo_config())}
+        if route == "/api/database":
+            name = _filename(body.get("name"))
+            data = body.get("data")
+            if not isinstance(data, str):
+                raise ValueError("请选择 SQLite 文件")
+            try:
+                raw = base64.b64decode(data, validate=True)
+            except ValueError as e:
+                raise ValueError("文件编码无效，请重新选择数据库") from e
+            if len(raw) > _MAX_DB:
+                raise _RequestError(413, "SQLite 文件不可超过 32 MiB")
+            if not raw.startswith(b"SQLite format 3\x00"):
+                raise ValueError("请选择有效的 SQLite 3 数据库")
+            return self._load(name, raw)
+        if route == "/api/check":
+            token = body.get("id")
+            if not isinstance(token, str) or token not in self.databases:
+                raise _RequestError(410, "数据库已过期，请重新选择文件或加载演示数据")
+            self.databases.move_to_end(token)
+            directory, name = self.databases[token]
+            return _check(body, Path(directory.name) / "data.db", name)
+        if route == "/api/parse":
+            return {"config": _parse(body.get("yaml"))}
+        if route == "/api/export":
+            config = _config(body.get("config"))
+            fields = {"title": config.pop("title"),
+                      "database": {"type": "sqlite", "path": _filename(body.get("name"))}, **config}
+            return {"yaml": yaml.safe_dump(fields, allow_unicode=True, sort_keys=False)}
+        raise _RequestError(404, "接口不存在")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    timeout = 15
+
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:
+            pass  # 用户在请求完成前关闭页面
+
+    def log_message(self, *args):
+        pass  # 不记录本地请求与数据
+
+    def _send(self, status: int, content: bytes, mime: str = "application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def send_error(self, code, message=None, explain=None):
+        if code == 501:
+            code, message = 405, "不支持该请求方法"
+        self._send(code, json.dumps({"error": message or "请求无效"}).encode())
+
+    def _local(self) -> bool:
+        port = self.server.server_port
+        suffix = "" if port == 80 else f":{port}"
+        host = self.headers.get("Host")
+        if host not in ("127.0.0.1" + suffix, "localhost" + suffix) or self.headers.get_all("Host") != [host]:
+            self.send_error(403, "仅允许本机访问")
+            return False
+        if self.command == "POST" and (
+            self.headers.get_all("Origin") != ["http://" + host] or self.headers.get_all("X-FDC") != ["1"]
+        ):
+            self.send_error(403, "请从本机校验页面发起请求")
+            return False
+        return True
+
+    def do_GET(self):
+        if not self._local():
+            return
+        asset = _ASSETS.get(self.path.partition("?")[0])
+        if not asset:
+            return self.send_error(404, "文件不存在")
+        name, mime = asset
+        try:
+            content = files("fin_data_check").joinpath("static").joinpath(name).read_bytes()
+        except OSError:
+            return self.send_error(404, "缺少页面资源，请检查安装文件")
+        self._send(200, content, mime)
+
+    def _read(self) -> dict:
+        if self.headers.get_content_type() != "application/json":
+            raise _RequestError(415, "请提交 JSON 数据")
+        lengths = self.headers.get_all("Content-Length", [])
+        if "Transfer-Encoding" in self.headers or len(lengths) != 1 or not lengths[0].isdigit():
+            raise ValueError("请求长度无效")
+        length = int(lengths[0])
+        if self.path == "/api/database":
+            if length > 4 * ((_MAX_DB + 2) // 3) + 8192:
+                raise _RequestError(413, "SQLite 文件不可超过 32 MiB")
+        elif length > _MIB:
+            raise _RequestError(413, "配置请求不可超过 1 MiB")
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        if not isinstance(body, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return body
+
+    def do_POST(self):
+        if not self._local():
+            return
+        try:
+            body = self._read()
+            # 其他标签的上传不会在校验期间淘汰当前数据库。
+            with self.server.lock:
+                result = self.server.dispatch(self.path, body)
+            data = json.dumps(result, ensure_ascii=False, default=str, allow_nan=False).encode()
+            if len(data) > 16 * _MIB:
+                raise _RequestError(413, "结果过大，请减少规则或样本数")
+        except _RequestError as e:
+            return self.send_error(e.status, str(e))
+        except (json.JSONDecodeError, UnicodeError, RecursionError, OverflowError):
+            return self.send_error(400, "数据格式无效或嵌套过深")
+        except ValueError as e:
+            return self.send_error(400, str(e))
+        except sqlite3.Error:
+            return self.send_error(400, "无法读取 SQLite 数据库，请检查文件是否完整、未加密")
+        except (OSError, TypeError):
+            return self.send_error(400, "无法处理数据，请检查文件和配置")
+        self._send(200, data)
+
+
+def create_server(port: int = 8765) -> _Server:
+    if not 0 <= port <= 65535:
+        raise ValueError("端口必须在 0 至 65535 之间")
+    return _Server(port)
+
+
+def serve(port: int = 8765, *, open_browser: bool = True) -> None:
+    with create_server(port) as server:
+        url = f"http://127.0.0.1:{server.server_port}/"
+        print(f"本机校验页面 {url}  （按 Ctrl+C 停止）", flush=True)
+        if open_browser:
+            threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass

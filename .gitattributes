@@ -1,0 +1,2 @@
+# Preserve CRLF in downloads for the Windows command interpreter.
+*.cmd -text

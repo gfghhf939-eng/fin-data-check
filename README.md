@@ -1,10 +1,38 @@
 # fin-data-check · 金融数据校验工具
 
-用 YAML 配置客户资料、账户余额和流水对账规则。一次运行即可得到**异常总数、问题样本和校验 SQL**。报告是单个离线 HTML 文件，可以按状态筛选，搜索规则或表名，展开查看明细。
+[![Python tests](https://github.com/gfghhf939-eng/fin-data-check/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/gfghhf939-eng/fin-data-check/actions/workflows/tests.yml)
+![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-306998)
+[![MIT License](https://img.shields.io/badge/license-MIT-08765a)](LICENSE)
 
-支持 Python 3.9+。SQLite 使用标准库，基础依赖只有 PyYAML。连接 MySQL 时另装 PyMySQL。
+**在本机检查客户资料、账户余额和跨表流水。** 用网页配置 9 类校验规则，或从命令行批量执行 YAML。每次运行都能查看异常数量、问题样本和校验 SQL，结果可导出为单个离线 HTML 文件。
 
-## 先跑一次示例
+Validate financial data and reconcile transactions with account balances. Configure checks in a local SQLite dashboard or use YAML and the CLI for SQLite and MySQL. Export a standalone HTML report.
+
+![工作台显示演示库的 12 条规则、通过率和各表的异常分布](docs/workbench.png)
+
+## 打开工作台
+
+需要 Python 3.9 或更高版本。**Windows 用户**可下载源码并解压，双击 [start-web.cmd](start-web.cmd)。缺少 PyYAML 时，启动脚本会询问是否在项目的 `.venv` 中安装。也可以在项目根目录执行以下命令。
+
+```bash
+python -m pip install .
+python -m fin_data_check web
+```
+
+浏览器会打开本机页面，自动校验内置的虚构演示库。点击“失败”，搜索“对账”，展开“流水汇总与客户余额对账”，即可看到客户 C003 的流水合计为 2,000，余额为 2,500，差额为 −500。
+
+默认地址为 `http://127.0.0.1:8765/`。端口被占用时可加 `--port 0` 自动选择空闲端口，或加 `--no-browser` 只打印访问地址。按 `Ctrl+C` 停止服务。
+
+### 用自己的 SQLite 数据做检查
+
+1. 进入“数据源”，选择或拖入已保存并关闭的 SQLite 文件。工作台只读取临时副本。切换库前请导出需要保留的配置。
+2. 在“规则配置”里新建规则，按表选列，填写范围、枚举值或对账条件。也可以导入可信 YAML，网页会忽略其中的数据库连接信息。
+3. 回到“校验概览”，按需修改“校验设置”。选择自己的库后，默认只统计数量。开启样本前先指定需要脱敏的结果列。
+4. 点击“运行校验”，按状态、表名或关键词定位异常。用“导出报告”保存完整 HTML，用“导出 YAML”保存规则。刷新页面会重置为演示库。
+
+工作台仅在本机回环地址提供服务。每个 SQLite 文件上限 32 MiB，每次运行最多 200 条规则，每条最多显示 100 个样本。最多保留最近使用的 5 份临时副本，服务正常停止时清理。较大的库、MySQL 和自动化任务请使用命令行。
+
+## 命令行演示
 
 在项目根目录执行以下命令。第一次运行时生成虚构的演示库，已有 `examples/demo.db` 就跳过第二步。
 
@@ -22,7 +50,9 @@ python -m fin_data_check run examples/demo.yaml -o report.html
 
 完整示例见 [demo.yaml](examples/demo.yaml)，数据来源见 [make_demo_db.py](examples/make_demo_db.py)。生成脚本会拒绝覆盖已有文件。
 
-## 换成自己的数据
+![在离线报告中按失败状态和对账关键词定位 C003 的差额](docs/report.png)
+
+## 编写 YAML 配置
 
 将下方内容保存为 `check.local.yaml`，修改库路径和表字段，再执行 `fin-data-check run check.local.yaml -o reports/check.html`。相对路径按运行命令时的工作目录解析。
 
@@ -83,6 +113,8 @@ rules:
 
 每条规则都可以写 `name`、`description` 和 `severity`。默认级别为 `error`。内置规则可用 `where` 过滤本表，`custom_sql` 直接在查询中写条件。
 
+同一层的 YAML 键不能重复。联表查询返回多个同名列时，请用 `AS` 区分各列，否则工具会提示执行错误。网页导入不支持 YAML 别名，导出的 `database.path` 只保留所选文件名。用命令行执行导出的配置时，请检查路径是否正确。
+
 ## 命令行与自动化
 
 ```bash
@@ -135,6 +167,10 @@ python -m unittest discover -s tests -v
 ```
 
 [自动测试配置](.github/workflows/tests.yml) 通过 [checkout](https://github.com/actions/checkout) 和 [setup-python](https://github.com/actions/setup-python) 在 Linux 与 Windows 上安装项目并测试安装后的包。SQLite 测试使用临时数据库。MySQL 测试覆盖 SQL 生成、环境变量和模拟游标，实际部署前请在目标 MySQL 实例验证。
+
+### 构建单文件版
+
+安装项目后执行 `python tools/build_web.py`，生成 `dist/fin-data-check-web.pyz`。运行 `python dist/fin-data-check-web.pyz` 即可启动工作台。单文件版包含 PyYAML 的纯 Python 实现及许可证，仍需本机 Python 解释器。启动时自动选择空闲端口。
 
 ## 后续计划
 

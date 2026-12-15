@@ -9,7 +9,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -82,9 +82,28 @@ def _validate_config(config: dict[str, Any]) -> None:
         raise ValueError("mask_columns 必须是列名列表")
 
 
+class _ConfigLoader(yaml.SafeLoader):
+    def compose_mapping_node(self, anchor):
+        # 在展开 << 合并之前检查同一层的显式键，允许覆盖从模板继承的默认值。
+        node = super().compose_mapping_node(anchor)
+        seen = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                continue
+            identity = (key.tag, key.value)
+            if identity in seen:
+                raise ValueError(f"YAML 第 {key.start_mark.line + 1} 行存在重复键 {key.value!r}")
+            seen.add(identity)
+        return node
+
+
+def load_yaml(source: str) -> Any:
+    return yaml.load(source, Loader=_ConfigLoader)
+
+
 def load_config(path: str | Path) -> dict[str, Any]:
     with open(path, encoding="utf-8") as f:
-        config = yaml.safe_load(f)
+        config = load_yaml(f.read())
     _validate_config(config)
     return config
 
@@ -137,7 +156,13 @@ def connect(db_config: dict[str, Any]):
     raise ValueError(f"不支持的数据库类型: {db_type}（支持 sqlite / mysql）")
 
 
-def run_checks(config: dict[str, Any], sample_limit: int = 20) -> CheckReport:
+def run_checks(
+    config: dict[str, Any],
+    sample_limit: int = 20,
+    *,
+    prepare_connection: Callable[[Any], None] | None = None,
+) -> CheckReport:
+    """执行规则。可在首条查询之前为当前连接设置额外的资源限制。"""
     _validate_config(config)
     if type(sample_limit) is not int or sample_limit < 0:
         raise ValueError("sample_limit 必须是非负整数")
@@ -146,6 +171,8 @@ def run_checks(config: dict[str, Any], sample_limit: int = 20) -> CheckReport:
     masked = {c.casefold() for c in masks}
     conn, placeholder, db_desc = connect(config["database"])
     with closing(conn):
+        if prepare_connection is not None:
+            prepare_connection(conn)
         results = [_run_rule(conn, placeholder, rule, sample_limit, masked) for rule in rules]
     return CheckReport(
         title=str(config.get("title") or "数据校验报告"),
@@ -189,6 +216,8 @@ def _sample(columns, row, masked: set[str]) -> dict[str, Any]:
 
 
 def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str]) -> None:
+    if len(result.columns) != len(set(result.columns)):
+        raise ValueError("查询结果列名重复，请用 AS 为同名列指定不同的别名")
     rule = result.rule
     pattern = None
     if rule.type == "regex":

@@ -58,9 +58,23 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--sample", type=int, default=20, help="每条失败规则的样本上限（默认 20，0 仅统计）")
     run.add_argument("--no-report", action="store_true", help="不生成 HTML 报告，只打印控制台摘要")
 
+    web = sub.add_parser("web", help="启动本机 SQLite 校验页面")
+    web.add_argument("--port", type=int, default=8765, help="本机端口（默认 8765，0 自动分配）")
+    web.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+
     sub.add_parser("rules", help="列出支持的规则类型")
 
     args = parser.parse_args(argv)
+
+    if args.command == "web":
+        from .web import serve
+
+        try:
+            serve(args.port, open_browser=not args.no_browser)
+        except (OSError, ValueError) as e:
+            print(f"无法启动本机页面：{e}", file=sys.stderr)
+            return 2
+        return 0
 
     if args.command == "rules":
         for name, desc in RULE_DESCRIPTIONS.items():

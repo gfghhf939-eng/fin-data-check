@@ -1,0 +1,87 @@
+# fin-data-check 示例配置（演示数据全部虚构）
+# 先生成演示库：python examples/make_demo_db.py
+# 再运行校验：  fin-data-check run examples/demo.yaml -o report.html
+
+title: 演示数据校验报告
+
+# 仅隐藏结果中指定列的值，不改变校验过程。这里保留客户号用于定位。
+mask_columns: [name, id_card, phone]
+
+database:
+  type: sqlite
+  path: examples/demo.db
+
+rules:
+  - name: 客户姓名不能为空
+    type: not_null
+    table: customer
+    column: name
+
+  - name: 身份证号不能重复
+    type: unique
+    table: customer
+    column: id_card
+
+  - name: 手机号格式校验
+    type: regex
+    table: customer
+    column: phone
+    pattern: '^1[3-9]\d{9}$'
+    description: 手机号应为 1 开头的 11 位数字
+
+  - name: 身份证号长度为 18 位
+    type: length
+    table: customer
+    column: id_card
+    exact: 18
+
+  - name: 客户等级取值范围
+    type: enum
+    table: customer
+    column: level
+    values: [普通, 白银, 黄金, 钻石]
+
+  - name: 开户日期格式
+    type: regex
+    table: customer
+    column: open_date
+    pattern: '^\d{4}-\d{2}-\d{2}$'
+
+  - name: 账户余额不能为负
+    type: range
+    table: account
+    column: balance
+    min: 0
+
+  - name: 账户状态取值范围
+    type: enum
+    table: account
+    column: status
+    values: [正常, 冻结, 销户]
+
+  - name: 账户客户号必须存在于客户表
+    type: foreign_key
+    table: account
+    column: customer_id
+    ref_table: customer
+    ref_column: customer_id
+
+  - name: 流水汇总与客户余额对账
+    type: cross_table_sum
+    table: account_flow
+    group_by: customer_id
+    sum_column: amount
+    ref_table: customer_balance
+    ref_key: customer_id
+    ref_column: balance
+    tolerance: 0.01
+
+  - name: 客户总数应为 8（自定义 SQL 期望值）
+    type: custom_sql
+    sql: SELECT COUNT(*) FROM customer
+    expect: 8
+
+  - name: 不应存在余额超过 100 万的账户（自定义 SQL 期望 0 行）
+    type: custom_sql
+    sql: SELECT * FROM account WHERE balance > 1000000
+    severity: warn

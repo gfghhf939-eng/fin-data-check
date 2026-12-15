@@ -4,15 +4,15 @@
 ![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-306998)
 [![MIT License](https://img.shields.io/badge/license-MIT-08765a)](LICENSE)
 
-**在本机检查客户资料、账户余额和跨表流水。** 用网页配置 9 类校验规则，或从命令行批量执行 YAML。每次运行都能查看异常数量、问题样本和校验 SQL，结果可导出为单个离线 HTML 文件。
+**在本机校验 Excel、CSV、SQLite 和 MySQL 数据。** v0.4.0 内置还款计划、流水余额对账、客户资料三套模板。网页支持自动匹配字段、手动调整映射、查看异常原因和修复建议，并导出离线 HTML 与 Excel 问题清单。还可以使用 9 类规则编写自己的 YAML。
 
-Validate financial data and reconcile transactions with account balances. Configure checks in a local SQLite dashboard or use YAML and the CLI for SQLite and MySQL. Export a standalone HTML report.
+Check Excel workbooks, CSV files and SQLite databases locally. Match fields to business templates or define checks in YAML. Export an offline HTML report and an Excel workbook with exceptions and skipped records. MySQL is available through the CLI.
 
 ![工作台显示演示库的 12 条规则、通过率和各表的异常分布](docs/workbench.png)
 
 ## 打开工作台
 
-需要 Python 3.9 或更高版本。**Windows 用户**可下载源码并解压，双击 [start-web.cmd](start-web.cmd)。缺少 PyYAML 时，启动脚本会询问是否在项目的 `.venv` 中安装。也可以在项目根目录执行以下命令。
+需要 Python 3.9 或更高版本。**Windows 用户**可下载源码并解压，双击 [start-web.cmd](start-web.cmd)。缺少依赖时，脚本会询问是否在项目的 `.venv` 中安装。也可以在项目根目录执行以下命令。
 
 ```bash
 python -m pip install .
@@ -22,6 +22,28 @@ python -m fin_data_check web
 浏览器会打开本机页面，自动校验内置的虚构演示库。点击“失败”，搜索“对账”，展开“流水汇总与客户余额对账”，即可看到客户 C003 的流水合计为 2,000，余额为 2,500，差额为 −500。
 
 默认地址为 `http://127.0.0.1:8765/`。端口被占用时可加 `--port 0` 自动选择空闲端口，或加 `--no-browser` 只打印访问地址。按 `Ctrl+C` 停止服务。
+
+### 先试一份 Excel
+
+1. 选择“导入数据”，打开 [双工作表示例](examples/repayment.xlsx)。数据全部虚构，故意保留了几处问题。
+2. 工作台自动打开“模板中心”。确认“借据”“还款计划”两表共 12 个字段。借据号保留前导零，金额单位为分，年利率单位为基点。
+3. 勾选“在网页和 HTML 中展示样本”，点击“应用并校验”。示例的 16 条规则应有 9 条通过、4 条失败、3 条无法复核。
+4. 展开 C09，查看借据 `0002` 第 2 期的利息差异。再看 C07，借据 `0003` 第 2 期的本金是 `abc`，因此有 2 期余额无法复核。
+5. 点击“导出异常 Excel”，得到校验概览、异常清单、无法复核三张表。示例有 4 条异常和 5 条跳过明细。同一笔数据可能触发多条规则。
+
+![模板中心匹配两张工作表](docs/templates.png)
+
+| 模板 | 命令行标识 | 输入要求 |
+| --- | --- | --- |
+| 还款计划 | `repayment` | 借据和还款计划两张表，金额为整数分，年利率 12% 写成 1200 基点 |
+| 流水余额对账 | `balance` | 流水表的客户号、金额和余额表的客户号、余额。两边使用同一单位，默认容差 0 |
+| 客户资料 | `customer` | 客户号、姓名、手机号。默认隐藏姓名和手机号 |
+
+可以多选 `.xlsx` 和 `.csv`。每个非空工作表或 CSV 文件导入为一张同名表，CSV 表名不含扩展名。第一行非空内容是表头，列名和表名不能重复。名称有歧义时请手动匹配。模板通过临时视图映射，原文件不会被修改。关闭模板中心后仍可自行配置规则。更换模板会替换规则和脱敏设置。
+
+- CSV 需用英文逗号，支持 UTF-8（含 BOM）和 GB18030。空单元格按 NULL 处理，整行为空时跳过。导入后原字段按文本保存，模板仅对期次、分、基点等整数字段作精确转换。
+- Excel 请先把公式粘贴为值，修正错误单元格，将百分比换成规定单位。日期会转成 `YYYY-MM-DD`，带非零时间的内容保留时间。请将长编号和高精度金额在源文件中存成文本，已被 Excel 舍入的数字无法还原。纯零补位格式如 `000000` 可保留前导零。
+- 一批最多 32 份文件、32 张表、32 MiB、25 万行和 200 万个单元格。每表最多 256 列，每份工作簿展开后限 96 MiB。超限请分批处理，旧版 `.xls` 请先另存为 `.xlsx`。
 
 ### 用自己的 SQLite 数据做检查
 
@@ -33,6 +55,15 @@ python -m fin_data_check web
 工作台仅在本机回环地址提供服务。每个 SQLite 文件上限 32 MiB，每次运行最多 200 条规则，每条最多显示 100 个样本。最多保留最近使用的 5 份临时副本，服务正常停止时清理。较大的库、MySQL 和自动化任务请使用命令行。
 
 ## 命令行演示
+
+导入文件可直接使用模板，命令行自动匹配与网页一致。需要手动匹配时，先在网页应用模板，再到“规则配置”导出 YAML。导出文件保留 `template` 和 `mapping`，`database.type` 为 `files` 时，`database.paths` 按命令运行目录解析。将配置和原始文件放在同一目录运行，或手动修改路径。
+
+```bash
+python -m fin_data_check check examples/repayment.xlsx --template repayment --xlsx reports/issues.xlsx -o reports/plan.html
+python -m fin_data_check check examples/流水.csv examples/余额.csv --template balance --no-report --xlsx reports/对账.xlsx
+python -m fin_data_check check examples/客户资料.csv --template customer --xlsx reports/客户异常.xlsx
+python -m fin_data_check run checks.yaml --xlsx reports/issues.xlsx
+```
 
 在项目根目录执行以下命令。第一次运行时生成虚构的演示库，已有 `examples/demo.db` 就跳过第二步。
 
@@ -123,7 +154,7 @@ rules:
 | `length` | 按字符数检查长度 | `table`、`column`、`min`、`max` 或 `exact` |
 | `foreign_key` | 本表字段值在参照表存在 | `table`、`column`、`ref_table`、`ref_column` |
 | `cross_table_sum` | 对比每组明细合计和唯一一条汇总金额 | 见上方配置 |
-| `custom_sql` | 默认期望 0 行。设置 `expect` 时必须恰好返回 1 行 1 列 | `sql`，可选 `expect` |
+| `custom_sql` | 默认期望 0 行。设置 `expect` 时必须恰好返回 1 行 1 列 | `sql`，可选 `expect` 或 `audit` |
 
 `range`、`enum`、`regex`、`length` 和 `foreign_key` 都跳过 NULL。`regex` 也跳过空字符串。必填字段应同时配置 `not_null`。唯一性和对账按异常组计数，其他多行查询按异常行计数。
 
@@ -132,6 +163,15 @@ rules:
 每条规则都可以写 `name`、`description` 和 `severity`。默认级别为 `error`。表名和列名支持中文及全角括号，如 `金额（元）`。内置规则可用 `where` 过滤本表。`custom_sql` 直接在查询中写条件，`SELECT` 或 `WITH` 前可写多行 `--` 或 `/* … */` 注释。
 
 同一层的 YAML 键不能重复。联表查询返回多个同名列时，请用 `AS` 区分各列，否则工具会提示执行错误。网页导入不支持 YAML 别名，导出的 `database.path` 只保留所选文件名。用命令行执行导出的配置时，请检查路径是否正确。
+
+## 怎么看校验数量和跳过数量
+
+v0.4.0 包含 v0.3.3 的复核状态改进。已校验数包含确认异常的记录。按行、分组或单值分别计数，不能跨规则相加当作客户数。`where` 排除的行不进入统计。
+
+- 确认异常优先显示“失败”或“警告”。规则既有异常又有跳过记录时，点击“含跳过”也能找到它。
+- 没有确认异常，但有记录缺少前置数据，或没有适用记录时，显示“无法复核”。例如只有等额本息时，等额本金公式没有适用记录。此时跳过数为 0，详情会注明原因。
+- 执行错误意味着查询未完成。普通 `custom_sql` 只能知道返回了多少条异常，无法推算总量，会显示“校验总量未知”。`expect` 计为 1 项。
+- 要逐行核算自定义 SQL，可用 `audit: true`，让查询返回所有适用记录，最后一列命名为 `fdc_status`，值为 `pass`、`fail` 或 `skip`。可添加 `reason`、`skip_reason`、`suggestion` 和 `unit`。可参考 [还款模板](templates/repayment_plan/check.yaml)。`audit` 与 `expect` 不能同时使用。
 
 ## 业务规则模板
 
@@ -158,14 +198,15 @@ fin-data-check run examples/demo.yaml --no-report
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 全部通过，或只有 `warn` 级的数据问题 |
+| `0` | 没有阻断性异常，可能有警告或无法复核的规则 |
 | `1` | 至少一条 `error` 级规则查出了异常数据 |
 | `2` | 配置、连接、执行或报告写入出错，优先于 `1` |
 
 单条 SQL 执行出错后会继续检查后续规则。即使出错的规则是 `warn` 级，也会返回 `2`。已经得到的结果仍会写进报告。
 
-- `--sample N` 每条规则最多保留 N 条问题样本，默认 20。设为 0 时仍统计全部异常，不输出样本或单值比对的具体值。筛选和折叠只改变显示，HTML 文件中仍包含生成时保留的样本。
-- `--no-report` 只打印摘要。生成报告时会创建父目录，并先写临时文件再替换旧报告。输出路径不能指向 YAML 配置、SQLite 数据库或其事务日志。
+- `--sample N` 限制每条规则的异常样本、跳过样本各最多 N 条，默认 20。设为 0 时 HTML 仅显示统计与说明。筛选和折叠只改变显示，HTML 文件中仍包含生成时保留的样本。
+- `--xlsx 文件名.xlsx` 显式导出完整的异常和跳过明细，**即使样本数为 0 也会导出明细**。网页导出会在同一个本机副本上重新执行所有规则，忽略页面筛选。输出沿用列脱敏，源字段写为文本，二进制内容只记录大小。若含执行错误或清单超限会中止导出，不会截取前几行冒充完整结果。明细合计限 5 万条、50 万个源字段值、约 1200 万个源字符，每张表最多 512 列。
+- `--no-report` 关闭 HTML 输出，仍可指定 `--xlsx`。生成报告时会创建父目录，并先写临时文件再替换旧报告。输出路径不能指向 YAML 配置、表格输入、SQLite 数据库或其事务日志。
 - 引擎每批读取 512 行，MySQL 使用非缓冲游标。`--sample` 限制内存中的样本数，数据库仍需完成查询和分组，正则校验仍要读取所有候选行。
 
 ## MySQL 和敏感字段
@@ -201,12 +242,12 @@ python -m unittest discover -s tests -v
 
 ### 构建单文件版
 
-安装项目后执行 `python tools/build_web.py`，生成 `dist/fin-data-check-web.pyz`。运行 `python dist/fin-data-check-web.pyz` 即可启动工作台。单文件版包含 PyYAML 的纯 Python 实现及许可证，仍需本机 Python 解释器。启动时自动选择空闲端口。
+安装项目后执行 `python tools/build_web.py`，生成 `dist/fin-data-check-web.pyz`。运行 `python dist/fin-data-check-web.pyz` 即可启动工作台。单文件版包含 PyYAML、openpyxl、et_xmlfile、defusedxml 的纯 Python 实现和许可证，需要本机 Python 解释器。默认自动选择空闲端口，也可添加 `check` 或 `run` 使用命令行。
 
 ## 后续计划
 
 - PostgreSQL 与 Oracle 支持
-- CSV / Excel 导出和历史结果对比
+- 历史结果对比
 - 征信、反洗钱与监管报送的虚构规则样例
 
 欢迎提交 Issue 与 PR。示例请使用虚构数据。

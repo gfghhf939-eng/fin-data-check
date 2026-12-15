@@ -46,6 +46,25 @@ class TestCli(unittest.TestCase):
         self.assertIn("核对记录", self.output.read_text(encoding="utf-8"))
         self.assertIn("核对记录", self.stdout.getvalue())
 
+    def test_sheet_templates_and_excel_output(self):
+        source = Path(__file__).resolve().parents[1] / "examples/repayment.xlsx"
+        file = self.root / "input.xlsx"
+        file.write_bytes(source.read_bytes())
+        excel = self.root / "issues.xlsx"
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["check", str(file), "--template", "repayment", "--no-report",
+                                   "--xlsx", str(excel)]), 1)
+            self.assertTrue(excel.read_bytes().startswith(b"PK"))
+            self.assertEqual(main(["check", str(file), "--template","repayment","--xlsx",
+                                   str(file), "--no-report"]), 2)
+            self.assertEqual(file.read_bytes(),source.read_bytes())
+        config = dict(database=dict(type="files",paths=[str(file)]),
+                      rules=[dict(type="not_null",table="借据",column="借据号")])
+        self.config.write_text(yaml.safe_dump(config),encoding="utf-8")
+        self.assertEqual(self.invoke("--xlsx",str(excel)),0)
+        self.assertIn("input.xlsx",self.output.read_text(encoding="utf-8"))
+        self.assertEqual(self.invoke("--xlsx",str(self.output)),2)
+
     def test_invalid_numeric_rows_have_data_exit_code_even_without_samples(self):
         config = {"database": {"path": str(self.db)}, "rules": [
             {"type": "range", "table": "items", "column": "label", "min": 0},

@@ -37,7 +37,8 @@ class TestRepaymentEdges(unittest.TestCase):
     def check(self, limit=100):
         report = run_checks(self.config, sample_limit=limit)
         self.assertFalse([r.error for r in report.results if r.error])
-        return {r.rule.name.split()[0]: r for r in report.results if not r.passed}
+        # 本组用例只统计已确认异常，无法复核的状态与数量由 test_coverage 独立检查。
+        return {r.rule.name.split()[0]: r for r in report.results if r.bad_count}
 
     def test_exact_one_cent_in_both_directions(self):
         self.add("exact")

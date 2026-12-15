@@ -38,7 +38,11 @@ class WebTest(unittest.TestCase):
         with closing(HTTPConnection(self.host, self.port, timeout=5)) as conn:
             conn.request(method, path, body, headers)
             response = conn.getresponse()
-            data = response.read().decode()
+            raw = response.read()
+            if response.headers.get_content_type().endswith("spreadsheetml.sheet"):
+                self.assertEqual(response.status, status)
+                return raw
+            data = raw.decode()
             self.assertEqual(response.status, status, data[:200])
             self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
             if response.headers.get_content_type() == "application/json":
@@ -57,6 +61,31 @@ class WebTest(unittest.TestCase):
         self.request("/static/../engine.py", status=404)
         self.request("/demo.yaml", status=404)
         self.request("/api/demo", status=404)
+
+    def test_excel_template_roundtrip(self):
+        from openpyxl import load_workbook
+        path = Path(__file__).resolve().parents[1] / "examples/repayment.xlsx"
+        db = self.request("/api/files", {"files": [
+            dict(name=path.name, data=base64.b64encode(path.read_bytes()).decode())]})
+        self.assertEqual(set(db["tables"]), {"借据", "还款计划"})
+        token = {"id": db["id"]}
+        choices = self.request("/api/templates", token)["templates"]
+        entry = next(e for e in choices if e["key"] == "repayment")
+        config = self.request("/api/template", dict(token, template="repayment", mapping=entry["mapping"]))["config"]
+        out = self.request("/api/export", {"name":path.name,"files":[path.name],"config":config})
+        self.assertEqual(yaml.safe_load(out["yaml"])["database"], dict(type="files",paths=[path.name]))
+        self.assertEqual(self.request("/api/parse",out)["config"],config)
+        payload = dict(token,config=config,sample=0)
+        res = self.request("/api/check",payload)
+        self.assertEqual([r["name"][:3] for r in res["results"] if r["bad_count"]],["C01","C04","C06","C09"])
+        self.assertNotIn("0003</td>",res["html"])
+        raw = self.request("/api/xlsx",payload)
+        with closing(load_workbook(io.BytesIO(raw))) as workbook:
+            self.assertIn("0003",str(list(workbook["异常清单"].values)))
+            self.assertIn("0003",str(list(workbook["无法复核"].values)))
+        self.request("/api/template", dict(token,template="customer",mapping={}),400)
+        self.request("/api/templates", dict(id="bad"),410)
+        self.request("/api/files", dict(files=[dict(name="a.xls",data="YWJj")]),400)
 
     def test_browser_origin_and_header_required(self):
         self.request("/", status=403, Host="invalid.example")
@@ -110,7 +139,9 @@ class WebTest(unittest.TestCase):
             raw = base64.b64encode(path.read_bytes()).decode()
         upload = self.request("/api/database", {"name": "repay.db", "data": raw})
         output = self.request("/api/check", {"config": config, "id": upload["id"]})
-        issues = [r for r in output["results"] if r["status"] != "pass"]
+        self.assertEqual([r["name"][:3] for r in output["results"] if r["status"] == "skipped"],
+                         ["C10", "C13"])
+        issues = [r for r in output["results"] if r["status"] not in ("pass", "skipped")]
         self.assertEqual([(r["name"][:3], r["status"], r["bad_count"]) for r in issues],
                          [("C12", "fail", 1)])
         row = issues[0]["sample_rows"][0]

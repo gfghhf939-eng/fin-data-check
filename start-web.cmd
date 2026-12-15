@@ -13,8 +13,8 @@ if not defined base (
     goto failed
 )
 
-echo 缺少 PyYAML 5.4 或更高版本。可在此项目的 .venv 中安装，不修改系统 Python。
-choice /C YN /M "是否创建或复用 .venv 并联网安装 PyYAML？"
+echo 缺少或需要更新表格读取、YAML 依赖。可在此项目的 .venv 中安装，不修改系统 Python。
+choice /C YN /M "是否创建或复用 .venv 并联网安装 PyYAML、openpyxl 和 defusedxml？"
 if not "%errorlevel%"=="1" goto cancel
 if not exist ".venv" %base% -X utf8 -m venv .venv || goto failed
 set "runner=.venv\Scripts\python.exe"
@@ -23,7 +23,7 @@ if errorlevel 1 (
     echo 此项目的 .venv 不可用。请检查目录和 Python 版本后重试。
     goto failed
 )
-%runner% -X utf8 -m pip --isolated install --disable-pip-version-check --no-cache-dir "PyYAML>=5.4" || goto failed
+%runner% -X utf8 -m pip --isolated install --disable-pip-version-check --no-cache-dir "PyYAML>=5.4" "openpyxl>=3.1.5,<4" "defusedxml>=0.7.1" || goto failed
 
 :run
 echo 工作台仅在本机运行。使用时请保留此窗口，按 Ctrl+C 停止服务。
@@ -37,7 +37,7 @@ exit /b 0
 :probe
 %* -c "import sys; sys.exit(sys.version_info < (3,9))" >nul 2>&1 || exit /b 0
 if not defined base set "base=%*"
-%* -c "import yaml, sys; sys.exit(tuple(map(int, yaml.__version__.split('.')[:2])) < (5,4))" >nul 2>&1 && set "runner=%*"
+%* -c "import yaml, openpyxl, defusedxml, sys; sys.exit(tuple(map(int, openpyxl.__version__.split('.')[:3])) < (3,1,5) or tuple(map(int, yaml.__version__.split('.')[:2])) < (5,4))" >nul 2>&1 && set "runner=%*"
 exit /b 0
 
 :failed

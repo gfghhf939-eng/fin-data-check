@@ -20,8 +20,11 @@ import yaml
 
 from .demo import create_demo, demo_config
 from .engine import load_yaml, run_checks
+from .excel import IssueExport, MIME
+from .imports import import_files, MAX_FILES
 from .report import render_html
 from .rules import Rule
+from .templates import catalog, template_config
 
 _MIB = 1024 * 1024
 _MAX_DB = 32 * _MIB
@@ -66,7 +69,12 @@ def _config(raw: dict) -> dict:
     masks = raw.get("mask_columns", [])
     if not isinstance(masks, list) or any(not isinstance(c, str) or not c.strip() for c in masks):
         raise ValueError("mask_columns 必须是列名列表")
-    return {"title": str(raw.get("title") or "数据校验报告"), "mask_columns": masks, "rules": rules}
+    config = {"title": str(raw.get("title") or "数据校验报告"), "mask_columns": masks, "rules": rules}
+    if "mapping" in raw or "template" in raw:
+        if not isinstance(raw.get("template"), str) or not isinstance(raw.get("mapping"), dict):
+            raise ValueError("请同时提供模板名称与字段映射")
+        config.update(template=raw["template"], mapping=raw["mapping"])
+    return config
 
 
 def _check_numbers(value) -> None:
@@ -141,24 +149,33 @@ def _cell(value):
     return value
 
 
-def _check(body: dict, path: Path, name: str) -> dict:
+def _check(body: dict, path: Path, name: str, *, xlsx=False) -> dict | bytes:
     sample = body.get("sample", 20)
     if type(sample) is not int or not 0 <= sample <= 100:
         raise ValueError("每条规则的样本数必须是 0 至 100 的整数")
     config = _config(body.get("config"))
     config["database"] = {"type": "sqlite", "path": str(path)}
-    report = run_checks(config, sample_limit=sample, prepare_connection=_prepare)
-    report.database_desc = f"SQLite: {name}"
+    export = IssueExport() if xlsx else None
+    report = run_checks(config, sample_limit=0 if export else sample, prepare_connection=_prepare,
+                        capture=export.add if export else None)
+    if export:
+        return export.xlsx(report)
+    report.database_desc = (f"本机文件 · {name}" if name.lower().endswith((".xlsx", ".csv"))
+                            else f"SQLite: {name}")
     results = []
     for r in report.results:
         if r.error == "OperationalError: interrupted":
             r.error = "已超过网页校验时间限制，请缩小查询范围或使用命令行运行"
         r.sample_rows = [{k: _cell(v) for k, v in row.items()} for row in r.sample_rows]
+        r.skipped_rows = [{k: _cell(v) for k, v in row.items()} for row in r.skipped_rows]
         r.note = _cell(r.note)
         results.append({
             "name": r.rule.name, "type": r.rule.type, "table": r.rule.table,
             "status": r.status, "bad_count": r.bad_count, "columns": r.columns,
             "sample_rows": r.sample_rows, "sql": r.sql, "note": r.note,
+            "checked_count": r.checked_count, "skipped_count": r.skipped_count,
+            "coverage": r.coverage, "skipped_rows": r.skipped_rows, "unit": r.unit,
+            "reason": r.reason, "skip_reason": r.skip_reason, "suggestion": r.suggestion,
             "error": r.error, "duration_ms": r.duration_ms,
         })
     return {"html": render_html(report), "results": results}
@@ -180,11 +197,13 @@ class _Server(ThreadingHTTPServer):
         _, (directory, _) = self.databases.popitem(last=False)
         directory.cleanup()
 
-    def _load(self, name: str, data: bytes | None = None) -> dict:
+    def _load(self, name: str, data: bytes | None = None, *, sheets=None) -> dict:
         directory = TemporaryDirectory(prefix="fin-data-check-")
         path = Path(directory.name) / "data.db"
         try:
-            if data is None:
+            if sheets is not None:
+                import_files(sheets, path)
+            elif data is None:
                 create_demo(path)
             else:
                 path.write_bytes(data)
@@ -198,9 +217,20 @@ class _Server(ThreadingHTTPServer):
             self._evict()
         return {"id": token, "name": name, "tables": tables, "warnings": warnings}
 
-    def dispatch(self, route: str, body: dict) -> dict:
+    def dispatch(self, route: str, body: dict) -> dict | bytes:
         if route == "/api/demo":
             return {**self._load("demo.db"), "config": _config(demo_config())}
+        if route == "/api/files":
+            inputs = body.get("files")
+            if not isinstance(inputs, list) or not 1 <= len(inputs) <= MAX_FILES:
+                raise ValueError("请选择 1 至 32 个 Excel 或 CSV 文件")
+            sheets = []
+            for item in inputs:
+                if not isinstance(item, dict) or not isinstance(item.get("data"), str):
+                    raise ValueError("文件格式无效")
+                sheets.append((_filename(item.get("name")), base64.b64decode(item["data"], validate=True)))
+            names = [name for name, _ in sheets]
+            return {**self._load("、".join(names), sheets=sheets), "files": names}
         if route == "/api/database":
             name = _filename(body.get("name"))
             data = body.get("data")
@@ -215,19 +245,31 @@ class _Server(ThreadingHTTPServer):
             if not raw.startswith(b"SQLite format 3\x00"):
                 raise ValueError("请选择有效的 SQLite 3 数据库")
             return self._load(name, raw)
-        if route == "/api/check":
+        if route in ("/api/check", "/api/xlsx", "/api/templates", "/api/template"):
             token = body.get("id")
             if not isinstance(token, str) or token not in self.databases:
                 raise _RequestError(410, "数据库已过期，请重新选择文件或加载演示数据")
             self.databases.move_to_end(token)
             directory, name = self.databases[token]
-            return _check(body, Path(directory.name) / "data.db", name)
+            path = Path(directory.name) / "data.db"
+            if route == "/api/templates":
+                return {"templates": catalog(_tables(path)[0])}
+            if route == "/api/template":
+                config = template_config(body.get("template"), _tables(path)[0], body.get("mapping"))
+                return {"config": _config(config)}
+            return _check(body, path, name, xlsx=route == "/api/xlsx")
         if route == "/api/parse":
             return {"config": _parse(body.get("yaml"))}
         if route == "/api/export":
             config = _config(body.get("config"))
-            fields = {"title": config.pop("title"),
-                      "database": {"type": "sqlite", "path": _filename(body.get("name"))}, **config}
+            if "files" in body:
+                names = body["files"]
+                if not isinstance(names, list) or not 1 <= len(names) <= MAX_FILES:
+                    raise ValueError("文件名列表无效")
+                db = {"type": "files", "paths": [_filename(n) for n in names]}
+            else:
+                db = {"type": "sqlite", "path": _filename(body.get("name"))}
+            fields = {"title": config.pop("title"), "database": db, **config}
             return {"yaml": yaml.safe_dump(fields, allow_unicode=True, sort_keys=False)}
         raise _RequestError(404, "接口不存在")
 
@@ -246,7 +288,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, content: bytes, mime: str = "application/json"):
         self.send_response(status)
-        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Type", mime if mime == MIME else mime + "; charset=utf-8")
+        if mime == MIME:
+            self.send_header("Content-Disposition", 'attachment; filename="issues.xlsx"')
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -300,9 +344,9 @@ class _Handler(BaseHTTPRequestHandler):
         if "Transfer-Encoding" in self.headers or len(lengths) != 1 or not lengths[0].isdigit():
             raise ValueError("请求长度无效")
         length = int(lengths[0])
-        if self.path == "/api/database":
+        if self.path in ("/api/database", "/api/files"):
             if length > 4 * ((_MAX_DB + 2) // 3) + 8192:
-                raise _RequestError(413, "SQLite 文件不可超过 32 MiB")
+                raise _RequestError(413, "数据文件合计不可超过 32 MiB")
         elif length > _MIB:
             raise _RequestError(413, "配置请求不可超过 1 MiB")
         body = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -318,6 +362,8 @@ class _Handler(BaseHTTPRequestHandler):
             # 其他标签的上传不会在校验期间淘汰当前数据库。
             with self.server.lock:
                 result = self.server.dispatch(self.path, body)
+            if isinstance(result, bytes):
+                return self._send(200, result, MIME)
             data = json.dumps(result, ensure_ascii=False, default=str, allow_nan=False).encode()
             if len(data) > 16 * _MIB:
                 raise _RequestError(413, "结果过大，请减少规则或样本数")

@@ -16,7 +16,9 @@
     const term = search.value.trim().toLowerCase();
     visible = rules.filter(rule => {
       const text = rule.querySelector("summary").textContent + rule.querySelector(".desc").textContent;
-      rule.hidden = (status !== "all" && rule.dataset.status !== status) || !text.toLowerCase().includes(term);
+      const matches = status === "partial" ? Number(rule.dataset.skips) > 0 :
+        status === "all" || rule.dataset.status === status;
+      rule.hidden = !matches || !text.toLowerCase().includes(term);
       return !rule.hidden;
     });
     document.querySelector("#empty").hidden = visible.length > 0;

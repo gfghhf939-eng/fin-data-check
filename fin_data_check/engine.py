@@ -14,10 +14,21 @@ from typing import Any, Callable
 import yaml
 
 from .repayment import register_repayment_functions
-from .rules import RULE_BUILDERS, CheckQuery, Rule
+from .rules import RULE_BUILDERS, CheckQuery, Rule, coverage_sql
 from .sqlite_numbers import register_sqlite_functions
 
 _BATCH_SIZE = 512
+
+_GUIDE = {
+    "not_null": ("字段为空", "对照原始凭证补齐必填字段。"),
+    "unique": ("同一键对应多条记录", "按重复键核对来源，排查重复导入或更正分组字段。"),
+    "range": ("值超出范围或不是有效数值", "核对数值、单位和上下限，清除金额中的非数字字符。"),
+    "length": ("字段长度不符合要求", "核对前导零、空格及规定长度。"),
+    "enum": ("字段不在允许的取值中", "按业务字典修正取值，检查多余的空格。"),
+    "regex": ("格式不符合要求", "检查位数、全角字符、空格或换行。"),
+    "foreign_key": ("参照表缺少对应记录", "检查关联键和参照数据是否属于同一批次。"),
+    "cross_table_sum": ("两侧对账不一致", "按分组键核对明细、汇总、重复记录和金额单位。"),
+}
 
 
 @dataclass
@@ -31,6 +42,51 @@ class RuleResult:
     error: str = ""
     duration_ms: float = 0.0
     note: str = ""
+    checked_count: int | None = None
+    skipped_count: int = 0
+    skipped_rows: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def unit(self) -> str:
+        if self.rule.type in ("unique", "cross_table_sum"):
+            return "组"
+        if "expect" in self.rule.params:
+            return "项"
+        return str(self.rule.params.get("unit") or "行")
+
+    @property
+    def coverage(self) -> str:
+        if self.error:
+            return "校验未完成"
+        if self.checked_count is None:
+            return "自定义查询仅返回异常，校验总量未知"
+        return f"已校验 {self.checked_count:,} {self.unit} · 跳过 {self.skipped_count:,} {self.unit}"
+
+    @property
+    def reason(self) -> str:
+        if not self.bad_count:
+            return ""
+        return str(self.rule.params.get("reason") or
+                   _GUIDE.get(self.rule.type, (self.rule.name, ""))[0])
+
+    @property
+    def skip_reason(self) -> str:
+        if self.skipped_count:
+            return str(self.rule.params.get("skip_reason") or "字段为空，无法复核。")
+        return "筛选范围内没有适用记录。" if self.checked_count == 0 else ""
+
+    @property
+    def suggestion(self) -> str:
+        if self.error:
+            return "检查表名、字段名和查询条件后重试。"
+        if self.passed:
+            return ""
+        if self.checked_count == 0 and not self.skipped_count:
+            return "确认本批次的数据范围和规则适用条件。"
+        if self.skipped_count and not self.bad_count and not self.rule.params.get("suggestion"):
+            return "补齐缺失的字段后重新校验。"
+        return str(self.rule.params.get("suggestion") or
+                   _GUIDE.get(self.rule.type, ("", "对照规则核实源数据并重新校验。"))[1])
 
     @property
     def status(self) -> str:
@@ -38,6 +94,8 @@ class RuleResult:
             return "error"
         if self.passed:
             return "pass"
+        if not self.bad_count and (self.skipped_count or self.checked_count == 0):
+            return "skipped"
         return "warn" if self.rule.severity == "warn" else "fail"
 
 
@@ -72,6 +130,10 @@ class CheckReport:
     @property
     def execution_errors(self) -> int:
         return sum(r.status == "error" for r in self.results)
+
+    @property
+    def skipped(self) -> int:
+        return sum(r.status == "skipped" for r in self.results)
 
 
 def _validate_config(config: dict[str, Any]) -> None:
@@ -165,6 +227,7 @@ def run_checks(
     sample_limit: int = 20,
     *,
     prepare_connection: Callable[[Any], None] | None = None,
+    capture: Callable[[RuleResult, dict, bool], None] | None = None,
 ) -> CheckReport:
     """执行规则。可在首条查询之前为当前连接设置额外的资源限制。"""
     _validate_config(config)
@@ -175,9 +238,17 @@ def run_checks(
     masked = {c.casefold() for c in masks}
     conn, placeholder, db_desc = connect(config["database"])
     with closing(conn):
+        if placeholder == "?":
+            conn.execute("BEGIN")
+        if "mapping" in config or "template" in config:
+            if placeholder != "?":
+                raise ValueError("模板映射仅支持本地文件或 SQLite")
+            from .templates import apply_mapping
+            apply_mapping(conn, config.get("template"), config.get("mapping"), masked)
+        _mask_aliases(rules, masked)
         if prepare_connection is not None:
             prepare_connection(conn)
-        results = [_run_rule(conn, placeholder, rule, sample_limit, masked) for rule in rules]
+        results = [_run_rule(conn, placeholder, rule, sample_limit, masked, capture) for rule in rules]
     return CheckReport(
         title=str(config.get("title") or "数据校验报告"),
         results=results,
@@ -186,7 +257,18 @@ def run_checks(
     )
 
 
-def _run_rule(conn, placeholder: str, rule: Rule, limit: int, masked: set[str]) -> RuleResult:
+def _mask_aliases(rules, masked):
+    for rule in rules:
+        if rule.type == "cross_table_sum":
+            for src, alias in (("group_by", "key_value"), ("ref_key", "key_value"),
+                               ("sum_column", "detail_sum"), ("ref_column", "summary_value")):
+                if str(rule.params.get(src, "")).rsplit(".", 1)[-1].casefold() in masked:
+                    masked.add(alias)
+                    if alias != "key_value":
+                        masked.add("diff")
+
+
+def _run_rule(conn, placeholder: str, rule: Rule, limit: int, masked: set[str], capture) -> RuleResult:
     start = time.perf_counter()
     result = RuleResult(rule=rule, passed=False)
     try:
@@ -194,6 +276,9 @@ def _run_rule(conn, placeholder: str, rule: Rule, limit: int, masked: set[str]) 
         sql = query.for_mysql() if placeholder == "%s" else query.sql
         result.sql = sql
         with closing(conn.cursor()) as cursor:
+            if rule.type != "custom_sql":
+                cursor.execute(coverage_sql(rule))
+                result.checked_count, result.skipped_count = map(int, cursor.fetchone())
             if query.params:
                 cursor.execute(sql, query.params)
             else:
@@ -202,10 +287,17 @@ def _run_rule(conn, placeholder: str, rule: Rule, limit: int, masked: set[str]) 
                 raise ValueError("校验 SQL 必须返回查询结果")
             result.columns = [col[0] for col in cursor.description]
             if query.expect_mode:
-                _check_scalar(cursor, result, query, limit, masked)
+                result.checked_count = 1
+                _check_scalar(cursor, result, query, limit, masked, capture)
             else:
-                _collect_rows(cursor, result, limit, masked)
-        result.passed = result.bad_count == 0
+                _collect_rows(cursor, result, limit, masked, capture)
+                if rule.type != "custom_sql" and result.skipped_count and (capture or limit):
+                    sql = coverage_sql(rule, skipped_rows=True)
+                    cursor.execute(sql if capture else f"{sql} LIMIT {int(limit)}")
+                    while batch := cursor.fetchmany(_BATCH_SIZE):
+                        for row in batch:
+                            _store(result, row, limit, masked, capture, skipped=True)
+        result.passed = not (result.bad_count or result.skipped_count or result.checked_count == 0)
     except Exception as e:  # 单条规则出错不中断其余校验，不把部分计数当作完整结果。
         result = RuleResult(rule, False, sql=result.sql, error=f"{type(e).__name__}: {e}")
     result.duration_ms = (time.perf_counter() - start) * 1000
@@ -236,10 +328,26 @@ def _regex_matcher(source: str):
     return matches
 
 
-def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str]) -> None:
+def _store(result, row, limit, masked, capture, skipped=False):
+    preview = result.skipped_rows if skipped else result.sample_rows
+    if capture or len(preview) < limit:
+        sample = _sample(result.columns, row, masked)
+        if capture:
+            capture(result, sample, skipped)
+        if len(preview) < limit:
+            preview.append(sample)
+
+
+def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str], capture) -> None:
     if len(result.columns) != len(set(result.columns)):
         raise ValueError("查询结果列名重复，请用 AS 为同名列指定不同的别名")
     rule = result.rule
+    audit = rule.type == "custom_sql" and rule.params.get("audit")
+    if audit:
+        if result.columns[-1] != "fdc_status":
+            raise ValueError("逐行复核的最后一列必须命名为 fdc_status")
+        result.columns.pop()
+        result.checked_count = 0
     matches = None
     if rule.type == "regex":
         matches = _regex_matcher(rule.params["pattern"])
@@ -248,15 +356,29 @@ def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str]) -> N
 
     # 全量计数，只有要展示的样本才转换成字典。
     while batch := cursor.fetchmany(_BATCH_SIZE):
+        if audit:
+            for row in batch:
+                status = row[-1]
+                if status not in ("pass", "fail", "skip"):
+                    raise ValueError("fdc_status 必须为 pass、fail 或 skip")
+                if status == "skip":
+                    result.skipped_count += 1
+                    _store(result, row, limit, masked, capture, skipped=True)
+                else:
+                    result.checked_count += 1
+                    if status == "fail":
+                        result.bad_count += 1
+                        _store(result, row, limit, masked, capture)
+            continue
         if matches is not None:
             batch = [row for row in batch if not matches(str(row[index]))]
         result.bad_count += len(batch)
-        remaining = limit - len(result.sample_rows)
-        if remaining > 0:
-            result.sample_rows.extend(_sample(result.columns, row, masked) for row in batch[:remaining])
+        remaining = max(0, limit - len(result.sample_rows))
+        for row in batch if capture else batch[:remaining]:
+            _store(result, row, limit, masked, capture)
 
 
-def _check_scalar(cursor, result: RuleResult, query: CheckQuery, limit: int, masked: set[str]) -> None:
+def _check_scalar(cursor, result: RuleResult, query: CheckQuery, limit: int, masked: set[str], capture) -> None:
     rows = cursor.fetchmany(2)
     if len(rows) != 1 or len(result.columns) != 1:
         raise ValueError("custom_sql 配置 expect 时必须恰好返回 1 行 1 列")
@@ -266,8 +388,8 @@ def _check_scalar(cursor, result: RuleResult, query: CheckQuery, limit: int, mas
         result.note = "期望值与实际值已隐藏"
     elif limit:
         result.note = f"期望值 {query.expect!r}，实际值 {actual!r}"
-    if result.bad_count and limit:
-        result.sample_rows.append(_sample(result.columns, rows[0], masked))
+    if result.bad_count:
+        _store(result, rows[0], limit, masked, capture)
 
 
 def _values_equal(actual: Any, expect: Any) -> bool:

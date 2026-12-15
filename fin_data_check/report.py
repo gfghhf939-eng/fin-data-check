@@ -9,19 +9,15 @@ from . import __version__
 from .engine import CheckReport, RuleResult
 from .rules import RULE_DESCRIPTIONS
 
-_LABELS = {"pass": "通过", "fail": "失败", "warn": "警告", "error": "执行错误"}
+_LABELS = {"pass": "通过", "fail": "失败", "warn": "警告", "error": "执行错误", "skipped": "无法复核"}
 
 
 def _issue_count(result: RuleResult) -> str:
     if result.error:
         return "未完成"
-    if result.passed:
+    if not result.bad_count:
         return "0"
-    if result.rule.type in {"unique", "cross_table_sum"}:
-        return f"{result.bad_count:,} 组"
-    if result.rule.type == "custom_sql" and "expect" in result.rule.params:
-        return "1 项"
-    return f"{result.bad_count:,} 行"
+    return f"{result.bad_count:,} {result.unit}"
 
 
 def _cell(value) -> str:
@@ -32,17 +28,18 @@ def _cell(value) -> str:
     return escape(str(value))
 
 
-def _samples(result: RuleResult) -> str:
-    if not result.sample_rows:
+def _samples(result: RuleResult, skipped=False) -> str:
+    rows = result.skipped_rows if skipped else result.sample_rows
+    if not rows:
         return ""
-    cols = result.columns or list(result.sample_rows[0])
+    cols = result.columns or list(rows[0])
     head = "".join(f'<th scope="col">{escape(c)}</th>' for c in cols)
     body = "".join(
         "<tr>" + "".join(f"<td>{_cell(row.get(c))}</td>" for c in cols) + "</tr>"
-        for row in result.sample_rows
+        for row in rows
     )
-    shown = len(result.sample_rows)
-    caption = f"问题样本 · 展示 {shown:,} / {result.bad_count:,}"
+    label, count = ("无法复核样本", result.skipped_count) if skipped else ("问题样本", result.bad_count)
+    caption = f"{label} · 展示 {len(rows):,} / {count:,}"
     return (f'<div class="scroll"><table><caption>{caption}</caption>'
             f'<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
 
@@ -57,12 +54,13 @@ def _rule_html(result: RuleResult, expanded: bool = False) -> str:
         target += " → " + str(rule.params.get("ref_table", ""))
     desc = rule.description or RULE_DESCRIPTIONS.get(rule.type, "")
     parts = [
-        f'<details class="rule {status}" data-status="{status}"{" open" if expanded else ""}>',
+        f'<details class="rule {status}" data-status="{status}" data-skips="{result.skipped_count}"'
+        f'{" open" if expanded else ""}>',
         '<summary class="row">',
         f'<span class="badge">{_LABELS[status]}</span>',
-        f'<strong>{escape(rule.name)}</strong>',
+        f'<strong>{escape(rule.name)}<small>{escape(result.coverage)}</small></strong>',
         f'<code class="target">{escape(target or rule.type)}</code>',
-        f'<span class="amount">{_issue_count(result)}</span>',
+        f'<span class="amount">{escape(_issue_count(result))}</span>',
         f'<span class="duration">{result.duration_ms:.1f} ms</span></summary>',
         '<div class="detail">',
         f'<div class="desc"><code>{escape(rule.type)}</code> {escape(desc)}</div>',
@@ -71,7 +69,10 @@ def _rule_html(result: RuleResult, expanded: bool = False) -> str:
         parts.append(f'<p class="err">{escape(result.error)}</p>')
     if result.note:
         parts.append(f'<p>{escape(result.note)}</p>')
-    parts.append(_samples(result))
+    for label, text in (("异常原因", result.reason), ("无法复核", result.skip_reason), ("修复建议", result.suggestion)):
+        if text:
+            parts.append(f"<p><b>{label}</b>　{escape(text)}</p>")
+    parts.extend((_samples(result), _samples(result, skipped=True)))
     if result.sql:
         parts.append(
             '<details class="sql"><summary>查看校验 SQL</summary>'
@@ -85,7 +86,7 @@ def render_html(report: CheckReport) -> str:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     rate = report.passed * 100 / report.total if report.total else 0
     counts = {"pass": report.passed, "fail": report.error_failed,
-              "warn": report.warn_failed, "error": report.execution_errors}
+              "warn": report.warn_failed, "error": report.execution_errors, "skipped": report.skipped}
     metrics = "".join(
         f'<div class="stat {status}"><dt>{_LABELS[status]}</dt><dd>{count:,}</dd></div>'
         for status, count in counts.items()
@@ -94,6 +95,9 @@ def render_html(report: CheckReport) -> str:
         f'<button type="button" data-filter="{status}" aria-pressed="false">{label}</button>'
         for status, label in _LABELS.items()
     )
+    partial = sum(r.skipped_count > 0 for r in report.results)
+    if partial:
+        filters += f'<button type="button" data-filter="partial" aria-pressed="false">含跳过 {partial}</button>'
     first = next((r for r in report.results if not r.passed), None)
     rules = "\n".join(_rule_html(r, expanded=r is first) for r in report.results)
     mask_note = ""
@@ -161,9 +165,11 @@ def print_summary(report: CheckReport) -> None:
         extra = ""
         if result.error:
             extra = f"（{result.error}）"
-        elif not result.passed:
+        elif result.bad_count:
             extra = f"（不合规 {_issue_count(result)}）"
-        print(f"[{_LABELS[result.status]}] {result.rule.name}{extra}")
+        print(f"[{_LABELS[result.status]}] {result.rule.name}{extra}　{result.coverage}")
+        if result.suggestion:
+            print(f"  {result.reason} {result.skip_reason} 修复建议　{result.suggestion}")
     print("-" * 60)
     print(f"共 {report.total} 条规则：通过 {report.passed}，失败 {report.error_failed}，"
-          f"警告 {report.warn_failed}，执行错误 {report.execution_errors}")
+          f"警告 {report.warn_failed}，执行错误 {report.execution_errors}，无法复核 {report.skipped}")

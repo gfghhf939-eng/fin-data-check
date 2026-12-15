@@ -219,11 +219,12 @@ def _build_foreign_key(rule: Rule) -> CheckQuery:
     ref = _param(rule, "ref_table")
     ref_table = _table(ref)
     ref_column = _column(_param(rule, "ref_column"), ref)
-    sql = (
-        f"SELECT a.* FROM {t} a WHERE a.{c} IS NOT NULL{_where(rule)} "
-        f"AND NOT EXISTS (SELECT 1 FROM {ref_table} b WHERE a.{c} = b.{ref_column})"
-    )
-    return CheckQuery(sql)
+    base = f"SELECT a.* FROM {t} a WHERE a.{c} IS NOT NULL{_where(rule)} AND "
+    # 导入的表通常没有索引。SQLite 可一次建好参照集合，避免为每条明细重扫全表。
+    # 显式剔除 NULL，否则一个空键会使所有不匹配的 NOT IN 条件变为 UNKNOWN。
+    sql = base + f"a.{c} NOT IN (SELECT {ref_column} FROM {ref_table} WHERE {ref_column} IS NOT NULL)"
+    mysql = base + f"NOT EXISTS (SELECT 1 FROM {ref_table} b WHERE a.{c} = b.{ref_column})"
+    return CheckQuery(sql, _mysql_sql=mysql)
 
 
 def _build_cross_table_sum(rule: Rule) -> CheckQuery:
@@ -310,9 +311,43 @@ def _build_custom_sql(rule: Rule) -> CheckQuery:
     sql = sql[start:]
     if not re.match(r"(?i)^(select|with)\b", sql):
         raise ValueError(f"规则「{rule.name}」(custom_sql) 只允许 SELECT 查询")
+    audit = rule.params.get("audit", False)
+    if not isinstance(audit, bool) or (audit and "expect" in rule.params):
+        raise ValueError("audit 必须为布尔值，逐行复核不能与 expect 同用")
     if "expect" in rule.params:
         return CheckQuery(sql, expect=rule.params["expect"], expect_mode=True)
     return CheckQuery(sql)
+
+
+def coverage_sql(rule: Rule, *, skipped_rows=False) -> str:
+    """内置规则按实际筛选范围计数。分组规则与原查询保持相同的键和 NULL 语义。"""
+    table = _table(rule.table)
+    where = _where(rule, "WHERE")
+    if rule.type == "unique":
+        cols = rule.params.get("columns", [rule.column])
+        keys = ", ".join(_column(c, rule.table) for c in cols)
+        return f"SELECT COUNT(*), 0 FROM (SELECT 1 FROM {table}{where} GROUP BY {keys}) g"
+    if rule.type == "cross_table_sum":
+        ref = rule.params["ref_table"]
+        key = _column(rule.params["group_by"], rule.table)
+        other = _column(rule.params["ref_key"], ref)
+        detail = f"SELECT DISTINCT {key} AS k FROM {table}{where}"
+        summary = f"SELECT DISTINCT {other} AS k FROM {_table(ref)}{_where(rule, 'WHERE', 'ref_where')}"
+        return (f"SELECT (SELECT COUNT(*) FROM ({detail}) d) + "
+                f"(SELECT COUNT(*) FROM ({summary}) b LEFT JOIN ({detail}) a "
+                "ON a.k = b.k WHERE a.k IS NULL), 0")
+    if rule.type == "not_null":
+        return f"SELECT COUNT(*), 0 FROM {table}{where}"
+    col = _column(rule.column, rule.table)
+    if rule.type == "foreign_key":
+        table += " a"
+    condition = f"{col} IS NULL"
+    if rule.type == "regex":
+        condition += f" OR LENGTH({col}) = 0"
+    if skipped_rows:
+        return f"SELECT * FROM {table} WHERE ({condition}){_where(rule)}"
+    skipped = f"COUNT(CASE WHEN {condition} THEN 1 END)"
+    return f"SELECT COUNT(*) - {skipped}, {skipped} FROM {table}{where}"
 
 
 RULE_BUILDERS: dict[str, Callable[[Rule], CheckQuery]] = {

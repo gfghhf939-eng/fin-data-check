@@ -8,17 +8,22 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from . import __version__
 from .engine import load_config, run_checks
+from .excel import IssueExport
+from .imports import import_files, MAX_BYTES, MAX_FILES
 from .report import print_summary, render_html
 from .rules import RULE_DESCRIPTIONS
+from .templates import template_config
 
 
-def _check_output(output: Path, config_path: Path, database: dict) -> None:
+def _check_output(output: Path, config_path: Path | None, database: dict) -> None:
     """拒绝覆盖输入文件，包括通过符号链接或硬链接指向同一文件的路径。"""
-    sources = [config_path]
+    sources = [config_path] if config_path else []
+    if database.get("type") == "files":
+        sources.extend(Path(p) for p in database["paths"])
     if str(database.get("type") or "sqlite").lower() == "sqlite" and database.get("path"):
         db = Path(database["path"]).resolve()
         # SQLite 的事务日志和共享内存文件也属于数据库。
@@ -28,20 +33,60 @@ def _check_output(output: Path, config_path: Path, database: dict) -> None:
     target = output.resolve()
     for source in sources:
         if target == source.resolve() or (target.exists() and source.exists() and target.samefile(source)):
-            raise ValueError(f"报告不能覆盖配置文件或 SQLite 数据库：{source}")
+            raise ValueError(f"报告不能覆盖配置文件或 SQLite 数据库、输入表格：{source}")
 
 
-def _write_report(output: Path, content: str) -> None:
+def _write_report(output: Path, content: str | bytes) -> None:
     """先写同目录临时文件，成功后再替换旧报告。"""
     output.parent.mkdir(parents=True, exist_ok=True)
-    tmp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False)
+    tmp = NamedTemporaryFile(mode="wb", dir=output.parent, delete=False)
     tmp_path = Path(tmp.name)
     try:
         with tmp:
-            tmp.write(content)
+            tmp.write(content.encode("utf-8") if isinstance(content, str) else content)
         tmp_path.replace(output)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _execute(args, out):
+    source = Path(args.config) if args.command == "run" else None
+    config = load_config(source) if source else {"database": {"type": "files", "paths": args.files}}
+    database = config["database"]
+    excel = Path(args.xlsx) if args.xlsx else None
+    if database.get("type") == "files":
+        names = database.get("paths")
+        if not isinstance(names, list) or not 1 <= len(names) <= MAX_FILES or not all(
+                isinstance(p, str) and p.strip() for p in names):
+            raise ValueError("database.paths 需要 1 至 32 个 Excel 或 CSV 文件路径")
+    if not args.no_report:
+        _check_output(out, source, database)
+    if excel:
+        _check_output(excel, source, database)
+        if not args.no_report and (excel.resolve() == out.resolve() or
+                (excel.exists() and out.exists() and excel.samefile(out))):
+            raise ValueError("HTML 和 Excel 输出路径不能相同")
+        if excel.suffix.lower() != ".xlsx":
+            raise ValueError("请指定 .xlsx 输出路径")
+    export = IssueExport() if excel else None
+    with TemporaryDirectory() as folder:
+        if database.get("type") == "files":
+            paths = [Path(p) for p in names]
+            if sum(p.stat().st_size for p in paths) > MAX_BYTES:
+                raise ValueError("文件合计不能超过 32 MiB")
+            db = Path(folder) / "data.db"
+            tables = import_files([(p.name, p.read_bytes()) for p in paths], db)
+            if not source:
+                config = template_config(args.template, tables)
+            config["database"] = {"type": "sqlite", "path": str(db)}
+        report = run_checks(config, sample_limit=0 if args.no_report else args.sample,
+                            capture=export.add if export else None)
+        if database.get("type") == "files":
+            report.database_desc = "本机文件 · " + "、".join(p.name for p in paths)
+    if export and not report.execution_errors:
+        _write_report(excel, export.xlsx(report))
+        print(f"Excel 清单已生成：{excel.resolve()}")
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,9 +99,14 @@ def main(argv: list[str] | None = None) -> int:
 
     run = sub.add_parser("run", help="按配置文件执行校验")
     run.add_argument("config", help="YAML 配置文件路径")
-    run.add_argument("-o", "--output", default="report.html", help="HTML 报告输出路径（默认 report.html）")
-    run.add_argument("--sample", type=int, default=20, help="每条失败规则的样本上限（默认 20，0 仅统计）")
-    run.add_argument("--no-report", action="store_true", help="不生成 HTML 报告，只打印控制台摘要")
+    check = sub.add_parser("check", help="直接按业务模板校验 XLSX 或 CSV")
+    check.add_argument("files", nargs="+", help="一个或多个文件")
+    check.add_argument("--template", choices=["repayment", "balance", "customer"], required=True)
+    for command in (run, check):
+        command.add_argument("-o", "--output", default="report.html", help="HTML 报告输出路径（默认 report.html）")
+        command.add_argument("--sample", type=int, default=20, help="每类 HTML 样本上限（默认 20，0 仅统计）")
+        command.add_argument("--no-report", action="store_true", help="不生成 HTML 报告")
+        command.add_argument("--xlsx", help="另存完整异常与跳过清单，不受样本数限制")
 
     web = sub.add_parser("web", help="启动本机 SQLite 校验页面")
     web.add_argument("--port", type=int, default=8765, help="本机端口（默认 8765，0 自动分配）")
@@ -81,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name:<16} {desc}")
         return 0
 
-    if args.command != "run":
+    if args.command not in ("run", "check"):
         parser.print_help()
         return 2
 
@@ -91,10 +141,7 @@ def main(argv: list[str] | None = None) -> int:
 
     out = Path(args.output)
     try:
-        config = load_config(args.config)
-        if not args.no_report:
-            _check_output(out, Path(args.config), config["database"])
-        report = run_checks(config, sample_limit=0 if args.no_report else args.sample)
+        report = _execute(args, out)
     except Exception as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2

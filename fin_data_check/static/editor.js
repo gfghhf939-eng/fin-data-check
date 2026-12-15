@@ -134,8 +134,9 @@ export function createEditor(container, tables, rule) {
     advanced.replaceChildren();
     if (type === "custom_sql") {
       field("sql", "查询语句", { wide: true, rows: 4, placeholder: "SELECT COUNT(*) FROM customer",
-        hint: "支持 SELECT 或 WITH 只读查询，开头可写 -- 或 /* … */ 注释。" });
-      field("expect", "期望值（可选）", { wide: true, placeholder: "留空时要求查询返回 0 行",
+        hint: rule?.audit ? "逐行复核。最后一列 fdc_status 必须返回 pass、fail 或 skip。" :
+          "支持 SELECT 或 WITH 只读查询，开头可写 -- 或 /* … */ 注释。" });
+      if (!rule?.audit) field("expect", "期望值（可选）", { wide: true, placeholder: "留空时要求查询返回 0 行",
         hint: '填写后查询须返回单个值。例如 8、null 或 "正常"。数字文本请加英文双引号。' });
     } else if (sum) {
       tableFields("table", "明细表", [["group_by", "明细分组列"], ["sum_column", "明细金额列"]]);

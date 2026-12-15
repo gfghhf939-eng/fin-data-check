@@ -48,12 +48,13 @@
   <section id="source" hidden>
     <div class="source-grid">
       <div class="panel picker">
-        <h2>切换数据库</h2>
+        <h2>导入本机文件</h2>
         <button class="dropzone" id="drop" data-action="upload">
-          <span data-icon="upload"></span><strong>点击选择或拖入 SQLite 文件</strong>
-          <small>.db / .sqlite / .sqlite3 · 最大 32 MiB</small>
+          <span data-icon="upload"></span><strong>点击选择或拖入数据文件</strong>
+          <small>Excel 多工作表、CSV 或 SQLite · 合计 32 MiB</small>
         </button>
-        <p>数据库副本只保存在本机临时目录。请选择已保存、已关闭的独立 SQLite 文件，确保最新数据已写入主文件。</p>
+        <p>可一次选多份 .xlsx 和 .csv。第一行填字段名，公式先粘贴为值，长编号请用文本格式。工作表名或 CSV 文件名将作为表名。</p>
+        <p>SQLite 请单独选择已关闭的完整数据库。所有校验只读取本机临时副本。</p>
         <button class="btn" data-action="demo"><span data-icon="reset"></span>载入演示库和示例规则</button>
       </div>
       <div class="panel schema">
@@ -65,7 +66,7 @@
   <noscript>请启用 JavaScript 后使用工作台。</noscript>
 </main>
 <footer class="wrap"><span data-icon="shield"></span><span id="foot">本机只读校验</span></footer>
-<input type="file" id="dbFile" accept=".db,.sqlite,.sqlite3,application/vnd.sqlite3" hidden>
+<input type="file" id="dbFile" accept=".xlsx,.csv,.db,.sqlite,.sqlite3,application/vnd.sqlite3" multiple hidden>
 <input type="file" id="yamlFile" accept=".yaml,.yml" hidden>
 <dialog id="dialog" aria-labelledby="dialogTitle">
   <div class="modal-head"><h2 id="dialogTitle"></h2>

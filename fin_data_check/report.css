@@ -22,6 +22,8 @@ time { padding-left: 14px; border-left: 1px solid #c5d1db }
 .pass { --fg: #08745d; --bg: #e0f6ed }
 .fail { --fg: #bb303a; --bg: #fff0ef }
 .warn { --fg: #925204; --bg: #fff3d7 }
+.skipped { --fg: #4b5698; --bg: #eef0ff }
+.row strong small { display:block; font-weight:400; color:var(--muted); margin-top:3px }
 .error { --fg: #7538a1; --bg: #f2eafa }
 .rate {
   background: conic-gradient(#107f6a var(--rate),#e6edf4 0); border-radius: 50%;
@@ -46,7 +48,7 @@ button, .search { font-size: 13px; border: 1px solid #d1dbe5; padding: 6px 13px;
 button:hover { background: #f1f6fc; color: var(--accent) }
 button[aria-pressed="true"] { color: white; background: var(--accent) }
 button:disabled { opacity: .5; cursor: default }
-.filters { gap: 4px }
+.filters { gap: 4px; flex-wrap: wrap }
 .filters button { border: 0; font-weight: 500 }
 .search { margin-left: auto; gap: 7px; padding-left: 11px }
 .search svg { width: 17px; fill: none; stroke: currentColor; stroke-width: 1.7 }

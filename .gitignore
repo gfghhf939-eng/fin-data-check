@@ -15,6 +15,12 @@ venv/
 *.local.yaml
 reports/
 report.html
+*.xlsx
+*.csv
+!examples/repayment.xlsx
+!examples/流水.csv
+!examples/余额.csv
+!examples/客户资料.csv
 .DS_Store
 .idea/
 .vscode/

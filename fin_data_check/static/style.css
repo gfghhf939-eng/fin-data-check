@@ -62,6 +62,10 @@ h2 small,h3 small { margin-left:8px }
 .pass { --color:#119673; --fg:#03765a; --bg:#e7f7ef }
 .fail { --color:#eb7767; --fg:#be4539; --bg:#fff0ed }
 .warn { --color:#edab44; --fg:#916010; --bg:#fff4dc }
+.skipped { --color:#8b90d0; --fg:#55599c; --bg:#eff0ff }
+.badge.skipped { padding-inline:5px }
+.check-row .rule-name { display:block }
+.rule-name small { display:block; font-size:12px; line-height:1.5; margin-top:2px; color:var(--muted); font-weight:400 }
 .error { --color:#9070d3; --fg:#6f4cb3; --bg:#f2ebfb }
 .overview { display:grid; grid-template-columns:1fr 1.14fr; padding:26px 0; margin-bottom:22px }
 .summary,.chart { padding-inline:clamp(22px,3vw,44px); min-width:0 }
@@ -135,6 +139,33 @@ p { font-size:14px; line-height:1.8; color:#556770; overflow-wrap:anywhere }
 .chips code { background:#f2f5f7; border-radius:5px; padding:3px 9px; color:#44606a }
 dialog { border:none; border-radius:16px; padding:0; width:min(580px,94vw); color:inherit; box-shadow:0 18px 60px #122e4333; max-height:94dvh }
 dialog::backdrop { background:#0a202d62 }
+.page-head > div { min-width:0 }
+.meta a { min-width:0; max-width:100% }
+.actions { flex-wrap:wrap }
+.template-dialog { width:min(830px,95vw) }
+.template-choices,#mapped { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px }
+.template-choices button { padding:14px 15px; flex-direction:column; align-items:start; gap:6px; border-radius:10px;
+  border:1px solid var(--line); white-space:normal; text-align:left }
+.template-choices button[aria-pressed=true] { background:var(--soft); color:var(--green); border-color:var(--green) }
+.template-choices button[aria-pressed=true] small { color:inherit }
+.template-choices button:hover { border-color:var(--green) }
+#templateHint { margin:12px 0 20px; color:var(--muted); font-size:13px }
+.match-info { display:flex; gap:12px; align-items:center; justify-content:space-between; margin-bottom:10px }
+#matchCount { font-size:13px; color:var(--green) }
+#mapped { grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr)); align-items:start }
+#mapped section { border:1px solid var(--line); border-radius:10px; padding-bottom:6px }
+#mapped label { display:grid; grid-template-columns:42% minmax(0,1fr); align-items:center; padding:4px 12px; font-size:13px }
+#mapped select { width:100%; height:33px; padding-inline:8px; font-size:13px }
+#mapped .source-match { background:#f4f7f7; padding-block:10px; border-radius:10px 10px 0 0; font-weight:600; margin-bottom:5px }
+#mapped .unmatched { border-color:#d2a65f; background-color:#fffaf1 }
+.preview { display:flex; gap:8px; align-items:center; margin:16px 0 6px; font-size:13px }
+.preview input { width:16px; height:16px; accent-color:var(--green) }
+@media(max-width:570px){
+  .template-choices { gap:5px }
+  .template-choices button { font-size:12px; padding:9px 6px; align-items:center; text-align:center }
+  .template-choices small { font-size:10px }
+  #mapped label { padding-inline:8px; font-size:12px }
+}
 body:has(dialog[open]) { overflow:hidden }
 .modal-head,.modal-foot { padding:16px 24px }
 .modal-head { justify-content:space-between; border-bottom:1px solid var(--line) }

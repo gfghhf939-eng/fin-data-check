@@ -299,6 +299,14 @@ py -3.11 -m venv .venv
 
 安装项目后执行 `python tools/build_web.py`，生成 `dist/fin-data-check-web.pyz`。运行 `python dist/fin-data-check-web.pyz` 即可启动工作台。单文件版包含 PyYAML、openpyxl、et_xmlfile、defusedxml 的纯 Python 实现和许可证，需要本机 Python 解释器。默认自动选择空闲端口，也可添加 `check` 或 `run` 使用命令行。
 
+## 代码签名政策
+
+Windows 免安装版由 GitHub Actions 从本仓库公开源码构建（见 [release-windows.yml](.github/workflows/release-windows.yml)），构建产物上传为工作流 artifact，发布附件与构建产物一致。维护者负责代码编写、审查与发布审批；每个正式版本的签名请求均由维护者本人逐一批准。
+
+Free code signing provided by SignPath.io, certificate by SignPath Foundation（申请中，批准后生效）。
+
+本工具完全在本机运行，不收集、不上传任何用户数据；导入的文件与校验结果只保存在用户自己的电脑上。
+
 ## 后续计划
 
 - PostgreSQL 与 Oracle 支持

@@ -133,6 +133,19 @@ rules:
 
 同一层的 YAML 键不能重复。联表查询返回多个同名列时，请用 `AS` 区分各列，否则工具会提示执行错误。网页导入不支持 YAML 别名，导出的 `database.path` 只保留所选文件名。用命令行执行导出的配置时，请检查路径是否正确。
 
+## 业务规则模板
+
+**[还款计划校验](templates/repayment_plan/README.md)** 自 v0.3.2 提供。模板用 16 条规则复核等额本息和等额本金，包括日期、期次、本金余额、利息、期供及空批次。示例含 4 组正常借据和 13 组虚构异常。此模板要求 SQLite 3.25+。
+
+在源码根目录生成演示库并运行校验。预期有 3 条通过、12 条失败、1 条警告，退出码为 1。
+
+```bash
+python templates/repayment_plan/make_data.py
+python -m fin_data_check run templates/repayment_plan/check.yaml -o reports/repayment.html
+```
+
+也可以在工作台选择 `templates/repayment_plan/repay.db`，然后导入同目录的 [check.yaml](templates/repayment_plan/check.yaml)。升级时请一起替换程序和模板。旧版 YAML 中的自定义 SQL 不会自动更新。
+
 ## 命令行与自动化
 
 ```bash

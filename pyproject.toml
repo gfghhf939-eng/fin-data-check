@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fin-data-check"
-version = "0.3.1"
+version = "0.3.2"
 description = "金融数据校验工具，支持本地 Web 界面、YAML 规则、跨表对账和离线 HTML 报告"
 readme = "README.md"
 license = { text = "MIT" }

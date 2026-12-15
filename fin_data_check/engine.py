@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 import yaml
 
+from .repayment import register_repayment_functions
 from .rules import RULE_BUILDERS, CheckQuery, Rule
 from .sqlite_numbers import register_sqlite_functions
 
@@ -131,6 +132,7 @@ def connect(db_config: dict[str, Any]):
         uri = Path(path).resolve().as_uri()
         conn = sqlite3.connect(f"{uri}?mode=ro", uri=True)
         register_sqlite_functions(conn)
+        register_repayment_functions(conn)
         return conn, "?", f"SQLite: {path}"
     if db_type == "mysql":
         password = _mysql_password(db_config)

@@ -1,0 +1,202 @@
+# fin-data-check 0.3.2+ 的还款计划模板。SQLite 专用，金额单位为整数分。
+# 在项目根目录执行 python templates/repayment_plan/make_data.py
+# 再运行 fin-data-check run templates/repayment_plan/check.yaml -o reports/repayment.html
+title: 还款计划校验报告
+database:
+  type: sqlite
+  path: templates/repayment_plan/repay.db
+
+rules:
+  - name: B01 借据表和计划表不能同时为空
+    severity: warn
+    type: custom_sql
+    description: 若业务要求每天必须有数据，可将 severity 改为 error。
+    sql: |
+      SELECT '空批次，没有可核验的借据或还款计划' AS issue
+      WHERE NOT EXISTS (SELECT 1 FROM loan) AND NOT EXISTS (SELECT 1 FROM repay_plan)
+
+  - name: L01 借据要素合法
+    type: custom_sql
+    sql: |
+      SELECT * FROM (
+        SELECT l.*, CASE
+          WHEN fdc_blank(loan_id) THEN '借据号为空或只含空白字符'
+          WHEN NOT fdc_cents(principal_amt) OR principal_amt = 0 THEN '放款本金无效，无法复核余额和期供'
+          WHEN typeof(rate_bp) <> 'integer' OR rate_bp < 0 THEN '利率无效，无法复核利息和等额本息期供'
+          WHEN typeof(term) <> 'integer' OR term NOT BETWEEN 1 AND 600 THEN '期数须为 1 至 600 的整数'
+          WHEN method IS NULL OR method NOT IN ('等额本息', '等额本金') THEN '还款方式无效'
+        END AS issue
+        FROM loan l
+      ) x WHERE issue IS NOT NULL
+
+  - name: L02 借据号不重复
+    type: unique
+    table: loan
+    column: loan_id
+
+  - name: C01 计划字段完整，日期有效，金额为非负整数分
+    type: custom_sql
+    sql: |
+      SELECT * FROM (
+        SELECT r.*, CASE
+          WHEN fdc_blank(loan_id) THEN '借据号为空或只含空白字符'
+          WHEN typeof(period_no) <> 'integer' OR period_no NOT BETWEEN 1 AND 600 THEN '期次无效'
+          WHEN NOT fdc_date(due_date) THEN '还款日须为真实日期，格式为 YYYY-MM-DD'
+          WHEN NOT fdc_cents(principal_amt) THEN '本金无效，无法复核本期期供及此后累计余额'
+          WHEN NOT fdc_cents(interest_amt) THEN '利息无效，无法复核本期利息和期供'
+          WHEN NOT fdc_cents(total_amt) THEN '期供无效，无法复核本期期供'
+          WHEN NOT fdc_cents(remaining_amt) THEN '剩余本金无效，无法复核本期余额及下一期利息'
+        END AS issue
+        FROM repay_plan r
+      ) x WHERE issue IS NOT NULL
+
+  - name: C02 同一借据期次不重复
+    type: unique
+    table: repay_plan
+    columns: [loan_id, period_no]
+
+  - name: C03 计划的借据号在借据表中存在
+    type: foreign_key
+    table: repay_plan
+    column: loan_id
+    ref_table: loan
+    ref_column: loan_id
+
+  - name: C04 各期本金合计等于放款本金
+    type: cross_table_sum
+    table: repay_plan
+    group_by: loan_id
+    sum_column: principal_amt
+    ref_table: loan
+    ref_key: loan_id
+    ref_column: principal_amt
+
+  - name: C05 期次从 1 到总期数且不缺号
+    type: custom_sql
+    sql: |
+      SELECT l.loan_id, l.term, COUNT(r.loan_id) AS plan_rows
+      FROM loan l LEFT JOIN repay_plan r ON r.loan_id = l.loan_id
+      WHERE typeof(l.term) = 'integer' AND l.term BETWEEN 1 AND 600
+      GROUP BY l.loan_id, l.term
+      HAVING COUNT(r.loan_id) <> l.term OR COUNT(DISTINCT r.period_no) <> l.term
+          OR MIN(r.period_no) <> 1 OR MAX(r.period_no) <> l.term
+
+  - name: C06 期供等于本金加利息
+    type: custom_sql
+    sql: |
+      SELECT * FROM repay_plan
+      WHERE fdc_cents(total_amt) AND fdc_cents(principal_amt) AND fdc_cents(interest_amt)
+        AND total_amt - principal_amt <> interest_amt
+
+  - name: C07 剩余本金等于放款本金减累计本金
+    description: 从放款本金逐期扣减。缺期、重复期或本金无效时，停止推算该借据受影响的余额。
+    type: custom_sql
+    sql: |
+      WITH RECURSIVE periods AS (
+        SELECT loan_id, period_no, MAX(principal_amt) AS paid, MAX(remaining_amt) AS actual
+        FROM repay_plan
+        WHERE typeof(period_no) = 'integer' AND period_no BETWEEN 1 AND 600
+        GROUP BY loan_id, period_no HAVING COUNT(*) = 1
+      ),
+      balances(loan_id, period_no, remaining_amt, expected_amt) AS (
+        SELECT loan_id, 0, NULL, MAX(principal_amt)
+        FROM loan GROUP BY loan_id
+        HAVING COUNT(*) = 1 AND fdc_cents(MAX(principal_amt)) AND MAX(principal_amt) > 0
+        UNION ALL
+        SELECT p.loan_id, p.period_no, p.actual, b.expected_amt - p.paid
+        FROM balances b JOIN periods p ON p.loan_id = b.loan_id AND p.period_no = b.period_no + 1
+        WHERE b.expected_amt >= 0 AND fdc_cents(p.paid)
+      )
+      SELECT * FROM balances
+      WHERE period_no > 0 AND fdc_cents(remaining_amt) AND remaining_amt <> expected_amt
+
+  - name: C08 还款日逐期递增
+    type: custom_sql
+    sql: |
+      WITH dates AS (
+        SELECT loan_id, period_no, MAX(due_date) AS due_date
+        FROM repay_plan WHERE typeof(period_no) = 'integer'
+        GROUP BY loan_id, period_no HAVING COUNT(*) = 1 AND fdc_date(MAX(due_date))
+      )
+      SELECT * FROM (
+        SELECT *, LAG(due_date) OVER (PARTITION BY loan_id ORDER BY period_no) AS previous_date
+        FROM dates
+      ) x WHERE due_date <= previous_date
+
+  - name: C09 利息按上期剩余本金计算
+    description: 首期使用放款本金，后续只使用相邻上一期有效的剩余本金。月息四舍五入到分。
+    type: custom_sql
+    sql: |
+      WITH periods AS (
+        SELECT loan_id, period_no, MAX(interest_amt) AS interest_amt, MAX(remaining_amt) AS balance
+        FROM repay_plan WHERE typeof(period_no) = 'integer' AND period_no BETWEEN 1 AND 600
+        GROUP BY loan_id, period_no HAVING COUNT(*) = 1
+      ),
+      previous AS (
+        SELECT *, LAG(period_no) OVER w AS prev_no, LAG(balance) OVER w AS prev_balance
+        FROM periods WINDOW w AS (PARTITION BY loan_id ORDER BY period_no)
+      )
+      SELECT * FROM (
+        SELECT p.loan_id, p.period_no, p.interest_amt,
+               fdc_interest(CASE WHEN p.period_no = 1 AND l.principal_amt > 0 THEN l.principal_amt
+                                 WHEN p.prev_no = p.period_no - 1 THEN p.prev_balance END,
+                            l.rate_bp) AS expected_amt
+        FROM previous p JOIN loan l ON p.loan_id = l.loan_id
+      ) x WHERE fdc_cents(interest_amt) AND interest_amt <> expected_amt
+
+  - name: C10 末期之前期供或本金保持一致
+    description: 等额本息看期供，等额本金看本金
+    type: custom_sql
+    sql: |
+      SELECT r.loan_id, l.method
+      FROM repay_plan r JOIN loan l ON l.loan_id = r.loan_id
+      WHERE r.period_no >= 1 AND r.period_no < l.term AND typeof(r.period_no) = 'integer'
+        AND typeof(l.term) = 'integer' AND l.term BETWEEN 1 AND 600
+        AND ((l.method = '等额本息' AND fdc_cents(r.total_amt))
+          OR (l.method = '等额本金' AND fdc_cents(r.principal_amt)))
+      GROUP BY r.loan_id, l.method
+      HAVING CASE l.method
+               WHEN '等额本息' THEN MIN(r.total_amt) <> MAX(r.total_amt)
+               ELSE MIN(r.principal_amt) <> MAX(r.principal_amt)
+             END
+
+  # 阈值单位为分，可按产品约定修改末尾的 10。
+  - name: C11 等额本息末期尾差提醒
+    description: 末期与首期期供相差超过 0.10 元时提醒人工复核。长期限贷款的正常尾差可能超过此值。
+    severity: warn
+    type: custom_sql
+    sql: |
+      SELECT r.loan_id, f.total_amt AS first_amt, r.total_amt AS last_amt,
+             r.total_amt - f.total_amt AS diff_amt
+      FROM repay_plan r
+      JOIN loan l ON l.loan_id = r.loan_id AND r.period_no = l.term
+      JOIN repay_plan f ON f.loan_id = r.loan_id AND f.period_no = 1
+      WHERE l.method = '等额本息' AND fdc_cents(r.total_amt) AND fdc_cents(f.total_amt)
+        AND ABS(r.total_amt - f.total_amt) > 10
+
+  - name: C12 等额本息期供与公式值相差不足 1 分
+    description: 末期前的整数期供须落在公式值向下、向上取整的闭区间内。
+    type: custom_sql
+    sql: |
+      SELECT * FROM (
+        SELECT r.loan_id, r.period_no, r.total_amt,
+               fdc_payment_floor(l.principal_amt, l.rate_bp, l.term) AS minimum_amt,
+               fdc_payment_ceil(l.principal_amt, l.rate_bp, l.term) AS maximum_amt
+        FROM repay_plan r JOIN loan l ON l.loan_id = r.loan_id
+        WHERE l.method = '等额本息' AND typeof(r.period_no) = 'integer'
+          AND r.period_no >= 1 AND r.period_no < l.term AND fdc_cents(r.total_amt)
+      ) x WHERE total_amt NOT BETWEEN minimum_amt AND maximum_amt
+
+  - name: C13 等额本金每期本金与公式值相差不足 1 分
+    description: 按本金除以期数的整数商和余数计算允许的本金区间，末期吸收尾差。
+    type: custom_sql
+    sql: |
+      SELECT * FROM (
+        SELECT r.loan_id, r.period_no, r.principal_amt,
+               l.principal_amt / l.term AS minimum_amt,
+               l.principal_amt / l.term + (l.principal_amt % l.term <> 0) AS maximum_amt
+        FROM repay_plan r JOIN loan l ON l.loan_id = r.loan_id
+        WHERE l.method = '等额本金' AND typeof(l.term) = 'integer' AND l.term BETWEEN 1 AND 600
+          AND typeof(r.period_no) = 'integer' AND r.period_no >= 1 AND r.period_no < l.term
+          AND fdc_cents(l.principal_amt) AND l.principal_amt > 0 AND fdc_cents(r.principal_amt)
+      ) x WHERE principal_amt NOT BETWEEN minimum_amt AND maximum_amt

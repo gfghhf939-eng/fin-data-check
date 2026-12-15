@@ -92,6 +92,32 @@ class WebTest(unittest.TestCase):
         self.assertEqual(result["results"][1]["sample_rows"][0]["key_value"], "A")
         self.assertIn("明细金额非数字", result["html"])
 
+    def test_repayment_template_import_and_exact_cent_report(self):
+        template = Path(__file__).resolve().parents[1] / "templates" / "repayment_plan" / "check.yaml"
+        config = self.request("/api/parse", {"yaml": template.read_text(encoding="utf-8")})["config"]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "repay.db"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    CREATE TABLE loan (loan_id TEXT, principal_amt INTEGER, rate_bp INTEGER,
+                                       term INTEGER, method TEXT);
+                    CREATE TABLE repay_plan (loan_id TEXT, period_no INTEGER, due_date TEXT,
+                        principal_amt INTEGER, interest_amt INTEGER, total_amt INTEGER, remaining_amt INTEGER);
+                    INSERT INTO loan VALUES ('A',2010000,1200,2,'等额本息');
+                    INSERT INTO repay_plan VALUES ('A',1,'2027-01-15',999999,20100,1020099,1010001),
+                        ('A',2,'2027-02-15',1010001,10100,1020101,0);
+                """)
+            raw = base64.b64encode(path.read_bytes()).decode()
+        upload = self.request("/api/database", {"name": "repay.db", "data": raw})
+        output = self.request("/api/check", {"config": config, "id": upload["id"]})
+        issues = [r for r in output["results"] if r["status"] != "pass"]
+        self.assertEqual([(r["name"][:3], r["status"], r["bad_count"]) for r in issues],
+                         [("C12", "fail", 1)])
+        row = issues[0]["sample_rows"][0]
+        self.assertEqual((row["total_amt"], row["minimum_amt"], row["maximum_amt"]),
+                         (1020099, 1020100, 1020100))
+        self.assertIn("1020099", output["html"])
+
     def test_demo_and_report(self):
         demo = self.request("/api/demo", {})
         self.assertEqual(demo["name"], "demo.db")

@@ -31,3 +31,9 @@ jobs:
       - run: python -m pip install .
       - run: python -I -X utf8 -m unittest discover -s tests -v
       - run: fin-data-check --version
+      - name: Build and verify the Windows portable ZIP
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install -r tools/requirements-windows.txt
+          python tools/build_windows.py
+          python tools/smoke_windows.py

@@ -4,13 +4,55 @@
 ![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-306998)
 [![MIT License](https://img.shields.io/badge/license-MIT-08765a)](LICENSE)
 
-**在本机校验 Excel、CSV、SQLite 和 MySQL 数据。** v0.4.0 内置还款计划、流水余额对账、客户资料三套模板。网页支持自动匹配字段、手动调整映射、查看异常原因和修复建议，并导出离线 HTML 与 Excel 问题清单。还可以使用 9 类规则编写自己的 YAML。
+**导入 Excel 或 CSV，找到还款计划中的利息差异、流水对账不平和客户资料异常。** 工作台在本机运行。三套业务模板支持自动匹配字段和手动调整，结果可导出为 Excel 问题清单或离线 HTML 报告。
+
+[![下载 Windows x64 免安装版](docs/download-windows.svg)](https://github.com/gfghhf939-eng/fin-data-check/releases/latest/download/fin-data-check-windows-x64.zip)
+
+Windows 64 位用户请选择 **`fin-data-check-windows-x64.zip`**。无需安装 Python 或 Excel。也可以[查看所有版本和发布说明](https://github.com/gfghhf939-eng/fin-data-check/releases)。
+
+## 第一次使用
+
+1. **完整解压**下载的 ZIP，双击 `fin-data-check.exe`。保留启动窗口，等待浏览器自动打开。
+2. **导入示例**。点击“导入数据”，选择 `examples/repayment.xlsx`。确认“还款计划”模板匹配了 12 个字段。示例全为虚构数据，可勾选展示样本并点击“应用并校验”。
+3. **定位并导出**。点“失败”，展开 C09，可以看到借据 `0002` 第 2 期的利息是 201 分，按规则应为 200 分。点击“导出异常 Excel”获取完整清单。
+
+### 15 秒操作演示
+
+![从导入双工作表、核对字段、筛选失败到定位一分钱差异并导出 Excel](docs/quickstart.gif)
+
+<details>
+<summary>如何修正示例，再验证 16 条规则全部通过</summary>
+
+先另存一份示例，在“还款计划”工作表里改两处。金额单位均为分。
+
+| 单元格 | 借据与期次 | 字段 | 原值 | 改为 |
+| --- | --- | --- | --- | --- |
+| E5 | 0002 第 2 期 | 利息 | 201 | 200 |
+| D8 | 0003 第 2 期 | 本期本金 | abc | 10000 |
+
+保存并重新导入副本，再点“应用并校验”。原数据触发 4 条失败、3 条无法复核，修正后 16 条规则均应通过。
+
+</details>
+
+## 常见问题
+
+**下载后找不到 EXE？** 在[发布页](https://github.com/gfghhf939-eng/fin-data-check/releases/latest)展开 Assets，选择 `fin-data-check-windows-x64.zip`。GitHub 自动生成的 Source code 压缩包供开发使用。
+
+**浏览器没有自动打开？** 保持启动窗口运行，点击“打开工作台”，或把“复制地址”得到的本机地址粘贴到浏览器。同一个 EXE 再次启动会唤回原窗口。地址的端口由程序自动分配。
+
+**如何停用？** 先导出需要的报告和 YAML，再回到启动窗口点“停止并退出”。只关闭浏览器标签页时服务会继续运行。重新打开网页不会恢复原标签页的配置。
+
+**能否不联网使用？** Windows 免安装版自带运行环境和示例。数据在本机临时副本上校验，正常退出时清理。导出的文件由你保管。分享前检查脱敏设置，Excel 导出包含所有异常及跳过明细，即使网页设置只显示统计。
+
+**Excel 提示无法导入？** 请用 `.xlsx`，把公式核实后粘贴为值，长编号按文本保存。每张表第一行非空内容应为字段名。还款金额用整数分，年利率用基点。12% 填 1200。
+
+**使用 macOS、Linux 或 MySQL？** 请使用下方的 Python 版。MySQL 通过命令行运行，需另装可选依赖。
 
 Check Excel workbooks, CSV files and SQLite databases locally. Match fields to business templates or define checks in YAML. Export an offline HTML report and an Excel workbook with exceptions and skipped records. MySQL is available through the CLI.
 
 ![工作台显示演示库的 12 条规则、通过率和各表的异常分布](docs/workbench.png)
 
-## 打开工作台
+## 从源码启动工作台
 
 需要 Python 3.9 或更高版本。**Windows 用户**可下载源码并解压，双击 [start-web.cmd](start-web.cmd)。缺少依赖时，脚本会询问是否在项目的 `.venv` 中安装。也可以在项目根目录执行以下命令。
 
@@ -240,7 +282,20 @@ python -m unittest discover -s tests -v
 
 [自动测试配置](.github/workflows/tests.yml) 通过 [checkout](https://github.com/actions/checkout) 和 [setup-python](https://github.com/actions/setup-python) 在 Linux 与 Windows 上安装项目并测试安装后的包。SQLite 测试使用临时数据库。MySQL 测试覆盖 SQL 生成、环境变量和模拟游标，实际部署前请在目标 MySQL 实例验证。
 
-### 构建单文件版
+### 构建 Windows x64 免安装版
+
+在 Windows x64 上使用带 Tcl/Tk 的 64 位 Python 3.11 和独立的虚拟环境。以下命令在源码根目录执行。
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r tools/requirements-windows.txt
+.\.venv\Scripts\python.exe tools/build_windows.py
+.\.venv\Scripts\python.exe tools/smoke_windows.py
+```
+
+`dist/fin-data-check-windows-x64.zip` 包含单文件 EXE、四份虚构示例、使用说明、演示与许可证。验证脚本会解压 ZIP，在没有 Python 命令的 PATH 中启动桌面版，检查重复启动、三套模板、导出与关闭清理。发布时保留此 ZIP 文件名，首页按钮会指向最新正式版的同名附件。
+
+### 构建 Python 单文件版
 
 安装项目后执行 `python tools/build_web.py`，生成 `dist/fin-data-check-web.pyz`。运行 `python dist/fin-data-check-web.pyz` 即可启动工作台。单文件版包含 PyYAML、openpyxl、et_xmlfile、defusedxml 的纯 Python 实现和许可证，需要本机 Python 解释器。默认自动选择空闲端口，也可添加 `check` 或 `run` 使用命令行。
 

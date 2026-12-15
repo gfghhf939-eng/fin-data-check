@@ -1,3 +1,5 @@
 # Preserve CRLF in downloads for the Windows command interpreter.
 *.cmd -text
 *.xlsx binary
+*.ico binary
+*.gif binary

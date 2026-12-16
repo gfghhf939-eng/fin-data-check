@@ -228,6 +228,7 @@ def run_checks(
     *,
     prepare_connection: Callable[[Any], None] | None = None,
     capture: Callable[[RuleResult, dict, bool], None] | None = None,
+    tracker=None,
 ) -> CheckReport:
     """执行规则。可在首条查询之前为当前连接设置额外的资源限制。"""
     _validate_config(config)
@@ -248,7 +249,7 @@ def run_checks(
         _mask_aliases(rules, masked)
         if prepare_connection is not None:
             prepare_connection(conn)
-        results = [_run_rule(conn, placeholder, rule, sample_limit, masked, capture) for rule in rules]
+        results = [_run_rule(conn, placeholder, rule, sample_limit, masked, capture, tracker) for rule in rules]
     return CheckReport(
         title=str(config.get("title") or "数据校验报告"),
         results=results,
@@ -268,7 +269,7 @@ def _mask_aliases(rules, masked):
                         masked.add("diff")
 
 
-def _run_rule(conn, placeholder: str, rule: Rule, limit: int, masked: set[str], capture) -> RuleResult:
+def _run_rule(conn, placeholder: str, rule: Rule, limit: int, masked: set[str], capture, tracker=None) -> RuleResult:
     start = time.perf_counter()
     result = RuleResult(rule=rule, passed=False)
     try:
@@ -289,14 +290,21 @@ def _run_rule(conn, placeholder: str, rule: Rule, limit: int, masked: set[str], 
             if query.expect_mode:
                 result.checked_count = 1
                 _check_scalar(cursor, result, query, limit, masked, capture)
+                if tracker:
+                    tracker.start(result, masked)
+                    tracker.record((), "fail" if result.bad_count else "pass")
             else:
-                _collect_rows(cursor, result, limit, masked, capture)
-                if rule.type != "custom_sql" and result.skipped_count and (capture or limit):
+                _collect_rows(cursor, result, limit, masked, capture, tracker)
+                if rule.type != "custom_sql" and result.skipped_count and (capture or limit or tracker):
                     sql = coverage_sql(rule, skipped_rows=True)
-                    cursor.execute(sql if capture else f"{sql} LIMIT {int(limit)}")
+                    cursor.execute(sql if capture or tracker else f"{sql} LIMIT {int(limit)}")
                     while batch := cursor.fetchmany(_BATCH_SIZE):
                         for row in batch:
+                            if tracker:
+                                tracker.record(row, "skip")
                             _store(result, row, limit, masked, capture, skipped=True)
+            if tracker:
+                tracker.finish(cursor, result)
         result.passed = not (result.bad_count or result.skipped_count or result.checked_count == 0)
     except Exception as e:  # 单条规则出错不中断其余校验，不把部分计数当作完整结果。
         result = RuleResult(rule, False, sql=result.sql, error=f"{type(e).__name__}: {e}")
@@ -338,7 +346,7 @@ def _store(result, row, limit, masked, capture, skipped=False):
             preview.append(sample)
 
 
-def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str], capture) -> None:
+def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str], capture, tracker=None) -> None:
     if len(result.columns) != len(set(result.columns)):
         raise ValueError("查询结果列名重复，请用 AS 为同名列指定不同的别名")
     rule = result.rule
@@ -348,6 +356,8 @@ def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str], capt
             raise ValueError("逐行复核的最后一列必须命名为 fdc_status")
         result.columns.pop()
         result.checked_count = 0
+    if tracker:
+        tracker.start(result, masked)
     matches = None
     if rule.type == "regex":
         matches = _regex_matcher(rule.params["pattern"])
@@ -361,6 +371,8 @@ def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str], capt
                 status = row[-1]
                 if status not in ("pass", "fail", "skip"):
                     raise ValueError("fdc_status 必须为 pass、fail 或 skip")
+                if tracker:
+                    tracker.record(row, status)
                 if status == "skip":
                     result.skipped_count += 1
                     _store(result, row, limit, masked, capture, skipped=True)
@@ -374,7 +386,9 @@ def _collect_rows(cursor, result: RuleResult, limit: int, masked: set[str], capt
             batch = [row for row in batch if not matches(str(row[index]))]
         result.bad_count += len(batch)
         remaining = max(0, limit - len(result.sample_rows))
-        for row in batch if capture else batch[:remaining]:
+        for row in batch if capture or tracker else batch[:remaining]:
+            if tracker:
+                tracker.record(row, "fail")
             _store(result, row, limit, masked, capture)
 
 

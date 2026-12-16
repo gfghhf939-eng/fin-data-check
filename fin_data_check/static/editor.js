@@ -82,7 +82,7 @@ export function createEditor(container, tables, rule) {
   const details = element("details", "", "wide");
   const advanced = element("div", "", "editor-grid");
   details.append(element("summary", "更多设置"), advanced);
-  details.open = Boolean(rule?.where || rule?.ref_where || rule?.description);
+  details.open = Boolean(rule?.where || rule?.ref_where || rule?.description || rule?.track_by);
 
   function field(key, title, { parent = body, wide, choices, multiple, rows, number, placeholder, hint } = {}) {
     const label = element("label", "", wide ? "wide" : "");
@@ -160,6 +160,10 @@ export function createEditor(container, tables, rule) {
     }
     const extra = { parent: advanced, wide: true, rows: 2 };
     field("description", "规则说明", { ...extra, placeholder: "在报告中说明校验目的或处理建议" });
+    if (!sum && type !== "unique") {
+      field("track_by", "历史定位字段（可选）", { parent: advanced, wide: true, placeholder: "loan_id, period_no",
+        hint: "填写能唯一定位记录的结果列名，多列用逗号分隔。留空自动识别常用编号，单值查询按整批对比。" });
+    }
     if (type !== "custom_sql") {
       const filter = { ...extra, placeholder: "只填 SQL 条件，例如 status = '正常'" };
       field("where", sum ? "明细筛选条件" : "筛选条件", filter);
@@ -201,6 +205,9 @@ export function createEditor(container, tables, rule) {
         result[key] = decimal && (String(n) !== value || !validScalar(n)) ? value : n;
       } else if (["description", "where", "ref_where"].includes(key)) {
         if (value) result[key] = value;
+      } else if (key === "track_by") {
+        const keys = value.split(/[,，]/).map(x => x.trim()).filter(Boolean);
+        if (keys.length) result[key] = keys;
       } else if (key === "columns") {
         const cols = input.multiple ? Array.from(input.selectedOptions, x => x.value) :
           value.split(/[,，]/).map(x => x.trim()).filter(Boolean);

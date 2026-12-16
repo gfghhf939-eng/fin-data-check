@@ -64,7 +64,8 @@ def _sheet(archive, name, headers, rows):
               '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
               '</sheetView></sheetViews><cols>')
         widths = {"规则名称": 44, "修复建议": 48, "异常原因": 42, "跳过原因": 42, "issue": 42,
-                  "已校验": 15, "跳过": 12, "异常": 12, "单位": 10, "状态": 15}
+                  "已校验": 15, "跳过": 12, "异常": 12, "单位": 10, "状态": 15,
+                  "定位字段": 38, "判定依据": 42, "说明": 56, "结果": 32, "处理备注": 36}
         for i, title in enumerate(headers, 1):
             width = widths.get(title, max(20, min(45, len(title)*2 + 5)))
             write(f'<col min="{i}" max="{i}" width="{width}" customWidth="1"/>')

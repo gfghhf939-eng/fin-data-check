@@ -1,4 +1,5 @@
 import { createEditor, RULE_NAMES } from "./editor.js";
+import { createHistory } from "./history.js";
 
 const $ = id => document.getElementById(id);
 const statusNames = {pass:"通过", fail:"失败", warn:"警告", error:"执行错误", skipped:"无法复核"};
@@ -26,7 +27,7 @@ document.querySelectorAll("[data-icon]").forEach(el => el.outerHTML = icon(el.da
 const btn = (action, text, glyph, cls="", attr="") =>
   `<button type="button" class="btn ${cls}" data-action="${action}" ${attr}>${glyph ? icon(glyph) : ""}${text}</button>`;
 const badge = status => `<span class="badge ${status}">${icon(status)}${statusNames[status]}</span>`;
-const page = () => ["rules", "source"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "home";
+const page = () => ["rules", "source", "history"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "home";
 const types = Object.keys(statusNames);
 const state = {
   db:null, demo:false, config:{title:"数据校验报告", mask_columns:[], rules:[]},
@@ -51,7 +52,7 @@ async function post(endpoint, body={}) {
   const response = await fetch("/api/"+endpoint, {
     method:"POST", headers:{"Content-Type":"application/json", "X-FDC":"1"}, body:JSON.stringify(body)
   }).catch(() => { throw new Error("连接中断，请确认本机的 fin-data-check 服务仍在运行。"); });
-  if (response.ok && endpoint==="xlsx") return response.blob();
+  if (response.ok && endpoint.endsWith("xlsx")) return response.blob();
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || "处理失败，请检查输入。");
   return result;
@@ -62,12 +63,14 @@ async function task(fn) {
   $("message").hidden = true;
   document.body.classList.add("busy");
   $("list").inert = true;
+  $("history").inert = true;
   try { await fn(); }
   catch (err) { showError(err); }
   finally {
     state.busy = false;
     document.body.classList.remove("busy");
     $("list").inert = false;
+    $("history").inert = false;
     render();
   }
 }
@@ -145,6 +148,12 @@ function render() {
     if (a.hash === "#"+view) a.setAttribute("aria-current","page");
     else a.removeAttribute("aria-current");
   });
+  $("history").hidden = view!=="history";
+  if (view==="history") {
+    for (const id of ["source","overview","list","demoTag"]) $(id).hidden=true;
+    archive.render();
+    return;
+  }
   $("title").textContent = {home:"数据校验工作台", rules:"规则配置", source:"数据源"}[view];
   $("demoTag").hidden = !state.demo;
   const db = state.db;
@@ -158,10 +167,12 @@ function render() {
   const runBtn = btn("run", "运行校验", "play", "primary", db && rules().length ? "" : "disabled");
   $("actions").innerHTML = home
     ? btn("upload","导入数据","upload") + templates + settings
+      + btn("saveRun","保存到历史","clock","",state.report && !state.report.results.some(r=>r.error) ? "" : "disabled")
       + btn("report","导出报告","download","",state.report ? "" : "disabled")
       + btn("xlsx","导出异常 Excel","sheet","",state.report ? "" : "disabled") + runBtn
     : editing
-    ? templates + btn("import","导入 YAML","upload","",db ? "" : "disabled") + btn("export","导出 YAML","download","",rules().length ? "" : "disabled")
+    ? templates + btn("presets","我的模板","copy") + btn("savePreset","保存模板","template","",rules().length ? "" : "disabled")
+      + btn("import","导入 YAML","upload","",db ? "" : "disabled") + btn("export","导出 YAML","download","",rules().length ? "" : "disabled")
       + btn("new","新建规则","plus","primary",rules().length >= 200 || !db ? "disabled" : "")
     : templates + btn("rules","配置规则","right","primary");
   $("foot").textContent = "本机只读校验 · " + (state.sample ? "每条最多展示 "+state.sample+" 条样本" : "仅统计，不展示样本")
@@ -253,7 +264,7 @@ function drawRows() {
       return `<button type="button" data-action="filter" data-value="${s}" aria-pressed="${state.filter === s}">${label}<small>${count}</small></button>`;
     }).join("") : "<h2>待校验规则</h2>";
   $("count").innerHTML = editing
-    ? `<span>显示 ${visible.length} / ${rules().length} 条 · 变更保存在当前页面，请导出 YAML 留存。</span>${btn("run","运行校验","play","primary",rules().length ? "" : "disabled")}`
+    ? `<span>显示 ${visible.length} / ${rules().length} 条 · 可保存模板或导出 YAML 留存。</span>${btn("run","运行校验","play","primary",rules().length ? "" : "disabled")}`
     : `<span>显示 ${visible.length} / ${rules().length} 条规则</span>${btn("rules","配置规则","edit","plain")}`;
   if (!visible.length) {
     const empty = !rules().length;
@@ -367,6 +378,7 @@ async function openTemplates() {
   const choices=templates.map(e=>`<button type="button" data-template="${e.key}">
     <strong>${esc(e.title)}</strong><small>${e.count} 条规则 · ${e.tables.length} 张表</small></button>`).join("");
   modal("模板中心", `<div class="template-choices">${choices}</div>
+    <div class="preset-link">${btn("presets","我的模板","copy","plain")}</div>
     <p id="templateHint"></p><div class="match-info"><b>确认字段匹配</b><span id="matchCount"></span></div>
     <div id="mapped"></div>
     <label class="preview"><input type="checkbox" id="preview" ${state.sample ? "checked" : ""}>在网页和 HTML 中展示样本（每类最多 ${state.sample||20} 条）</label>
@@ -436,11 +448,14 @@ async function openTemplates() {
 }
 function help() {
   modal("使用帮助", `<article><h3>1. 导入数据</h3><p>默认显示虚构演示库。点击「导入数据」，可多选 Excel、CSV，或单独打开 SQLite。本机只读取临时副本。MySQL 请使用命令行。</p>
-    <h3>2. 选择业务模板</h3><p>在模板中心选择还款计划、流水余额对账或客户资料。确认表名、字段和单位后点击「应用并校验」。也可在「规则配置」新建规则或导入可信 YAML。导入只读取规则与字段映射。刷新会重置工作台，请及时导出 YAML。</p>
+    <h3>2. 选择业务模板</h3><p>在模板中心选择还款计划、流水余额对账或客户资料。确认表名、字段和单位后点击「应用并校验」。也可在「规则配置」新建规则或导入可信 YAML。导入只读取规则与字段映射。刷新会重置工作台，请先保存模板或导出 YAML。</p>
     <h3>3. 查看结果</h3><p>点击规则行查看原因和修复建议。无法复核表示缺少前置数据或没有适用记录。发现异常时优先显示失败或警告，并保留跳过数量。执行错误表示校验未完成。</p>
-    <h3>4. 导出结果</h3><p>HTML 报告只保留设置中指定的样本。导出异常 Excel 会对临时副本重新执行所有规则，包含全部异常和跳过明细，忽略样本上限和页面筛选。分享前请检查脱敏设置。</p></article>`);
+    <h3>4. 导出结果</h3><p>HTML 报告只保留设置中指定的样本。导出异常 Excel 会对临时副本重新执行所有规则，包含全部异常和跳过明细，忽略样本上限和页面筛选。分享前请检查脱敏设置。</p>
+    <h3>5. 跟踪整改</h3><p>在规则配置中保存模板。初检后点击「保存到历史」，修正原文件并重新导入，沿用相同规则再保存一次。在「校验历史」选择同一业务的两个批次，对比异常并导出整改报告。只有再次明确通过的记录才算已修复。</p></article>`);
 }
+const archive = createHistory({$, state, esc, btn, modal, notify, post, task, invalidate, download, badge});
 const actions = {
+  ...archive.actions,
   templates:()=>task(openTemplates),
   xlsx:()=>task(async()=>{
     const data=await post("xlsx",{id:state.db.id,config:state.config});

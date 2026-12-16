@@ -319,13 +319,15 @@ def _build_custom_sql(rule: Rule) -> CheckQuery:
     return CheckQuery(sql)
 
 
-def coverage_sql(rule: Rule, *, skipped_rows=False) -> str:
+def coverage_sql(rule: Rule, *, skipped_rows=False, tracking=None) -> str:
     """内置规则按实际筛选范围计数。分组规则与原查询保持相同的键和 NULL 语义。"""
     table = _table(rule.table)
     where = _where(rule, "WHERE")
     if rule.type == "unique":
         cols = rule.params.get("columns", [rule.column])
         keys = ", ".join(_column(c, rule.table) for c in cols)
+        if tracking is not None:
+            return f"SELECT {keys} FROM {table}{where} GROUP BY {keys}"
         return f"SELECT COUNT(*), 0 FROM (SELECT 1 FROM {table}{where} GROUP BY {keys}) g"
     if rule.type == "cross_table_sum":
         ref = rule.params["ref_table"]
@@ -333,9 +335,16 @@ def coverage_sql(rule: Rule, *, skipped_rows=False) -> str:
         other = _column(rule.params["ref_key"], ref)
         detail = f"SELECT DISTINCT {key} AS k FROM {table}{where}"
         summary = f"SELECT DISTINCT {other} AS k FROM {_table(ref)}{_where(rule, 'WHERE', 'ref_where')}"
+        if tracking is not None:
+            return (f"SELECT k FROM ({detail}) UNION ALL "
+                    f"SELECT b.k FROM ({summary}) b LEFT JOIN ({detail}) a ON a.k = b.k WHERE a.k IS NULL")
         return (f"SELECT (SELECT COUNT(*) FROM ({detail}) d) + "
                 f"(SELECT COUNT(*) FROM ({summary}) b LEFT JOIN ({detail}) a "
                 "ON a.k = b.k WHERE a.k IS NULL), 0")
+    if tracking is not None:
+        from .imports import quote
+        alias = " a" if rule.type == "foreign_key" else ""
+        return f"SELECT {', '.join(quote(c) for c in tracking)} FROM {table}{alias}{where}"
     if rule.type == "not_null":
         return f"SELECT COUNT(*), 0 FROM {table}{where}"
     col = _column(rule.column, rule.table)

@@ -21,6 +21,7 @@ import yaml
 from .demo import create_demo, demo_config
 from .engine import load_yaml, run_checks
 from .excel import IssueExport, MIME
+from .history import History
 from .imports import import_files, MAX_FILES
 from .report import render_html
 from .rules import Rule
@@ -34,6 +35,8 @@ _ASSETS = {
     "/static/style.css": ("style.css", "text/css"),
     "/static/app.js": ("app.js", "text/javascript"),
     "/static/editor.js": ("editor.js", "text/javascript"),
+    "/static/history.js": ("history.js", "text/javascript"),
+    "/static/history.css": ("history.css", "text/css"),
 }
 
 
@@ -66,6 +69,11 @@ def _config(raw: dict) -> dict:
         columns = rule.get("columns", [])
         if not isinstance(columns, list) or not all(isinstance(c, str) for c in columns):
             raise ValueError("规则的 columns 必须是列名列表")
+        if "track_by" in rule:
+            keys = rule["track_by"]
+            if (not isinstance(keys, list) or not keys or
+                    any(not isinstance(k, str) or not k.strip() for k in keys) or len(set(keys)) != len(keys)):
+                raise ValueError("规则的 track_by 必须是不重复的非空列名列表")
     masks = raw.get("mask_columns", [])
     if not isinstance(masks, list) or any(not isinstance(c, str) or not c.strip() for c in masks):
         raise ValueError("mask_columns 必须是列名列表")
@@ -185,6 +193,7 @@ class _Server(ThreadingHTTPServer):
     def __init__(self, port: int):
         self.lock = threading.Lock()
         self.databases = OrderedDict()
+        self.history = History()
         super().__init__(("127.0.0.1", port), _Handler)
 
     def server_close(self):
@@ -245,13 +254,31 @@ class _Server(ThreadingHTTPServer):
             if not raw.startswith(b"SQLite format 3\x00"):
                 raise ValueError("请选择有效的 SQLite 3 数据库")
             return self._load(name, raw)
-        if route in ("/api/check", "/api/xlsx", "/api/templates", "/api/template"):
+        if route == "/api/history":
+            return self.history.list_runs()
+        if route == "/api/history/detail":
+            return self.history.detail(body.get("id"))
+        if route in ("/api/history/compare", "/api/history/xlsx"):
+            return self.history.compare(body, excel=route.endswith("/xlsx"))
+        if route == "/api/presets":
+            return self.history.list_presets()
+        if route == "/api/presets/save":
+            return self.history.save_preset(body.get("name"), _config(body.get("config")))
+        if route == "/api/presets/get":
+            return {"config": _config(self.history.preset(body.get("id")))}
+        if route in ("/api/history/delete", "/api/presets/delete"):
+            return self.history.delete(body.get("id"), preset=route == "/api/presets/delete")
+        if route in ("/api/check", "/api/xlsx", "/api/templates", "/api/template", "/api/history/save"):
             token = body.get("id")
             if not isinstance(token, str) or token not in self.databases:
                 raise _RequestError(410, "数据库已过期，请重新选择文件或加载演示数据")
             self.databases.move_to_end(token)
             directory, name = self.databases[token]
             path = Path(directory.name) / "data.db"
+            if route == "/api/history/save":
+                config = _config(body.get("config"))
+                config["database"] = {"type": "sqlite", "path": str(path)}
+                return self.history.save(body, config, _prepare)
             if route == "/api/templates":
                 return {"templates": catalog(_tables(path)[0])}
             if route == "/api/template":

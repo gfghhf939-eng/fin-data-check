@@ -17,7 +17,7 @@ PACKAGE = ROOT / "fin_data_check"
 OUTPUT = ROOT / "dist"
 NAME = "fin-data-check"
 ASSETS = ("demo.yaml", "repayment.yaml", "report.css", "report.js", "static/index.html",
-          "static/app.js", "static/editor.js", "static/style.css")
+          "static/app.js", "static/editor.js", "static/style.css", "static/history.js", "static/history.css")
 SAMPLES = ("repayment.xlsx", "客户资料.csv", "流水.csv", "余额.csv")
 
 

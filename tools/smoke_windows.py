@@ -67,7 +67,7 @@ def _start(binary, scratch):
            if not k.startswith(("PYTHON", "VIRTUAL_ENV", "TCL_", "TK_", "_PYI_"))}
     system = Path(os.environ["SYSTEMROOT"])
     env.update(PATH=os.pathsep.join([str(system / "System32"), str(system)]),
-               TEMP=str(scratch), TMP=str(scratch))
+               TEMP=str(scratch), TMP=str(scratch), FDC_DATA_DIR=str(scratch / "校验历史"))
     require(not shutil.which("python.exe", path=env["PATH"]), "测试环境中的 PATH 仍包含 Python")
     info = subprocess.STARTUPINFO()
     info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -129,16 +129,29 @@ def verify(origin, folder):
         req = Request(f"{origin}/api/{endpoint}", json.dumps(body).encode(),
                       headers={"Origin": origin, "X-FDC": "1", "Content-Type": "application/json"})
         with http.open(req, timeout=12) as response:
-            return response.read() if endpoint == "xlsx" else json.load(response)
+            return response.read() if endpoint.endswith("xlsx") else json.load(response)
 
     with http.open(origin + "/", timeout=10) as page:
         require("数据校验工作台" in page.read().decode(), "缺少应用页面")
-    for name in ("app.js", "editor.js", "style.css"):
+    for name in ("app.js", "editor.js", "style.css", "history.js", "history.css"):
         with http.open(f"{origin}/static/{name}", timeout=10) as response:
             require(response.read(), f"缺少静态资源 {name}")
     demo = post("demo", {})
     result = post("check", {"id": demo["id"], "config": demo["config"]})
     require(len(result["results"]) == 12, "内置演示异常")
+    require(not post("history", {})["runs"], "普通校验不得自动保存历史")
+    preset = post("presets/save", dict(name="测试模板", config=demo["config"]))
+    require(post("presets/get", preset)["config"] == demo["config"], "模板回读异常")
+    post("presets/delete", preset)
+    runs = [post("history/save", dict(id=demo["id"], config=demo["config"], name=n)) for n in ("初检", "复核")]
+    pair = dict(before=runs[0]["id"], after=runs[1]["id"])
+    counts = post("history/compare", pair)["counts"]
+    require(counts["open"] > 0 and not counts["new"] and not counts["fixed"], "历史对比不一致")
+    with closing(load_workbook(BytesIO(post("history/xlsx", pair)))) as report:
+        require(report.sheetnames == ["整改概览", "规则对比", "整改明细"], "缺少整改工作表")
+    for run in runs:
+        post("history/delete", {"id": run["id"]})
+    print("PASS history, presets and remediation workbook", flush=True)
     for key, names, expected in (
         ("repayment", ["repayment.xlsx"], (9, 4, 3, 4, 5)),
         ("balance", ["流水.csv", "余额.csv"], (3, 1, 0, 4, 0)),

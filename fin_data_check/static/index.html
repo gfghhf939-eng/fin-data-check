@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>数据校验工作台 · fin-data-check</title>
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/history.css">
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
@@ -18,7 +19,7 @@
       </svg>fin-data-check
     </a>
     <nav aria-label="主导航">
-      <a href="#home">校验概览</a><a href="#rules">规则配置</a><a href="#source">数据源</a>
+      <a href="#home">校验概览</a><a href="#history">校验历史</a><a href="#rules">规则配置</a><a href="#source">数据源</a>
     </nav>
     <span class="connection"><i></i>本地运行</span>
     <button class="plain help" data-action="help"><span data-icon="help"></span>使用帮助</button>
@@ -34,6 +35,7 @@
     <div class="actions" id="actions"></div>
   </div>
   <section class="panel overview" id="overview" aria-label="校验统计" hidden></section>
+  <section id="history" aria-label="校验历史和整改对比" hidden></section>
   <section class="panel list" id="list" hidden>
     <div class="toolbar">
       <div id="filters" class="filters" role="group" aria-label="结果筛选"></div>

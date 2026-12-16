@@ -22,7 +22,7 @@ def build() -> Path:
         package = ROOT / "fin_data_check"
         # 只收录代码和指定资源，不打包用户配置、数据库、虚拟环境或平台专用扩展。
         for pattern in ("*.py", "demo.yaml", "repayment.yaml", "report.css", "report.js",
-                        "static/*.js", "static/*.html", "static/*.css"):
+                        "trial_*.csv", "static/*.js", "static/*.html", "static/*.css"):
             for src in package.glob(pattern):
                 dest = stage / src.relative_to(ROOT)
                 dest.parent.mkdir(parents=True, exist_ok=True)

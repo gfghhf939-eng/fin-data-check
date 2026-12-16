@@ -17,7 +17,8 @@ PACKAGE = ROOT / "fin_data_check"
 OUTPUT = ROOT / "dist"
 NAME = "fin-data-check"
 ASSETS = ("demo.yaml", "repayment.yaml", "report.css", "report.js", "static/index.html",
-          "static/app.js", "static/editor.js", "static/style.css", "static/history.js", "static/history.css")
+          "static/app.js", "static/editor.js", "static/style.css", "static/history.js", "static/history.css",
+          "static/trial.js", "static/trial.css", "trial_loans.csv", "trial_actual.csv")
 SAMPLES = ("repayment.xlsx", "客户资料.csv", "流水.csv", "余额.csv")
 
 
@@ -93,6 +94,8 @@ def package(binary, number):
             z.write(ROOT / "LICENSE", prefix + "LICENSE")
             for sample in SAMPLES:
                 z.write(ROOT / "examples" / sample, prefix + "examples/" + sample)
+            for sample in ("trial_loans.csv", "trial_actual.csv"):
+                z.write(PACKAGE / sample, prefix + "examples/" + sample)
             for name, path in _licenses():
                 z.write(path, prefix + "licenses/" + name)
         with ZipFile(staging) as z:

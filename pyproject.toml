@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fin-data-check"
-version = "0.5.0"
+version = "0.6.0"
 description = "本机校验 Excel、CSV 与数据库，支持业务模板、YAML 规则、跨表对账和异常清单"
 readme = "README.md"
 license = { text = "MIT" }
@@ -22,4 +22,4 @@ fin-data-check = "fin_data_check.cli:main"
 include = ["fin_data_check*"]
 
 [tool.setuptools.package-data]
-fin_data_check = ["report.css", "report.js", "demo.yaml", "repayment.yaml", "static/*.html", "static/*.css", "static/*.js"]
+fin_data_check = ["report.css", "report.js", "demo.yaml", "repayment.yaml", "trial_*.csv", "static/*.html", "static/*.css", "static/*.js"]

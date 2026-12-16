@@ -21,6 +21,8 @@ report.html
 !examples/流水.csv
 !examples/余额.csv
 !examples/客户资料.csv
+!fin_data_check/trial_loans.csv
+!fin_data_check/trial_actual.csv
 .DS_Store
 .idea/
 .vscode/

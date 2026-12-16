@@ -1,16 +1,19 @@
 """用户主动保存的本机校验历史、自定义模板及整改对比。"""
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import secrets
 import sqlite3
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from .engine import run_checks
+from .engine import RuleResult, run_checks
 from .excel import _book
+from .rules import Rule
 from .tracking import Tracker
 
 _STATES = {"new": "新增", "open": "未修复", "fixed": "已修复", "review": "待复核"}
@@ -96,14 +99,85 @@ class History:
                 raise ValueError("记录不存在，请刷新列表")
         return {"deleted": True}
 
+    def _secret(self):
+        with self.connect() as db:
+            db.execute("INSERT OR IGNORE INTO settings VALUES ('secret',?)", (secrets.token_bytes(32),))
+            return db.execute("SELECT value FROM settings WHERE key='secret'").fetchone()[0]
+
+    def _insert(self, summary, records):
+        with self.connect() as db:
+            db.execute("INSERT INTO runs VALUES (?,?,?)", (summary["id"], _json(summary), _json(records)))
+        return summary
+
+    def save_trial(self, body, trial):
+        if not trial.compared:
+            raise ValueError("请先导入实际还款计划再保存对比结果")
+        if body.get("expected") is not None and body["expected"] != trial.summary():
+            raise ValueError("试算结果已变化，请重新对比后再保存")
+        name = _name(body.get("name"))
+        labels = body.get("labels", False)
+        if type(labels) is not bool or (labels and trial.hide):
+            raise ValueError("隐藏借据号时不能保存明文定位字段")
+        secret = self._secret()
+        # 范围仅由预期一侧决定。顺序无关，修复实际行不改变范围。原始合同不写入历史。
+        contracts = sorted(
+            (
+                loan.loan_id,
+                loan.amount,
+                loan.rate,
+                loan.term,
+                loan.method,
+                loan.start.isoformat(),
+                loan.due_day or loan.start.day,
+                asdict(p),
+            )
+            for loan, p in trial.contracts
+        )
+        raw = _json(["trial_v1", trial.tolerance, contracts]).encode()
+        scope = hmac.digest(secret, raw, "sha256").hex()
+        tracker = Tracker(secret, labels)
+        for field, checks in trial.checks.items():
+            rule = Rule(
+                "贷款试算 · " + field,
+                "custom_sql",
+                params={
+                    "audit": True,
+                    "track_by": ["loan_id", "period_no"],
+                    "unit": "期",
+                    "reason": field + "与本次预期不一致或无法匹配",
+                    "suggestion": "按原试算口径复核借据号、期次及差异明细。",
+                },
+            )
+            result = RuleResult(rule, False, columns=["loan_id", "period_no"], checked_count=0)
+            tracker.start(result, {"loan_id"} if trial.hide else set())
+            for key, state in checks:
+                tracker.record(key, state)
+                result.checked_count += int(state != "skip")
+                result.skipped_count += int(state == "skip")
+                result.bad_count += int(state == "fail")
+            result.passed = bool(result.checked_count and not result.skipped_count and not result.bad_count)
+            tracker.finish(None, result)
+        summary = dict(
+            id=secrets.token_hex(16),
+            name=name,
+            created=_now(),
+            scope=scope,
+            labels=labels,
+            kind="trial",
+            policies=list(trial.policies),
+            tolerance=trial.tolerance,
+            total=len(tracker.rules),
+            passed=sum(r["status"] == "pass" for r in tracker.rules),
+            bad=len(trial.diffs),
+            skipped=sum(r["skipped"] for r in tracker.rules),
+        )
+        return self._insert(summary, tracker.rules)
+
     def save(self, body, config, prepare):
         name, labels = _name(body.get("name")), body.get("labels", False)
         if type(labels) is not bool:
             raise ValueError("请确认定位字段保存方式")
-        with self.connect() as db:
-            db.execute("INSERT OR IGNORE INTO settings VALUES ('secret',?)", (secrets.token_bytes(32),))
-            secret = db.execute("SELECT value FROM settings WHERE key='secret'").fetchone()[0]
-        tracker = Tracker(secret, labels)
+        tracker = Tracker(self._secret(), labels)
         report = run_checks(config, sample_limit=0, prepare_connection=prepare, tracker=tracker)
         for r in report.results:
             if r.error:
@@ -115,9 +189,7 @@ class History:
         summary = dict(id=secrets.token_hex(16), name=name, created=_now(), scope=tracker.scope(config),
                        total=report.total, passed=report.passed, labels=labels,
                        bad=sum(r.bad_count for r in report.results), skipped=sum(r.skipped_count for r in report.results))
-        with self.connect() as db:
-            db.execute("INSERT INTO runs VALUES (?,?,?)", (summary["id"], _json(summary), _json(tracker.rules)))
-        return summary
+        return self._insert(summary,tracker.rules)
 
     @staticmethod
     def _read(db, key):
@@ -140,7 +212,7 @@ class History:
             before, old = self._read(db, body.get("before"))
             after, new = self._read(db, body.get("after"))
         if before["scope"] != after["scope"]:
-            raise ValueError("两次校验的规则、字段映射或定位键不同，不能直接对比")
+            raise ValueError("两次校验的规则、字段映射、定位键或试算口径不同，不能直接对比")
         counts = dict.fromkeys(_STATES, 0)
         rows = []
         by_rule = []
@@ -201,6 +273,9 @@ def _workbook(before, after, counts, rows, by_rule):
                ["基准异常", before["bad"], "包含警告"], ["复核异常", after["bad"], "包含警告"]]
     notes = ["本次首次发现", "两次均存在", "同一定位键本次明确通过", "缺失、跳过、键不明确等。重复键按两次较大异常数计"]
     summary.extend([_STATES[k], n, note] for (k, n), note in zip(counts.items(), notes))
+    if after.get("kind") == "trial":
+        summary.append(["试算金额容差",after["tolerance"],"单位为分，仅适用于金额。"])
+        summary.extend(["试算口径",n,label] for n,label in enumerate(after["policies"],1))
     details = ([_STATES[r["status"]], r["rule"], r["ref"], r["label"], r["before"], r["after"],
                 r["note"], r["reason"], r["suggestion"], "", ""] for r in rows)
     return _book([

@@ -133,7 +133,7 @@ def verify(origin, folder):
 
     with http.open(origin + "/", timeout=10) as page:
         require("数据校验工作台" in page.read().decode(), "缺少应用页面")
-    for name in ("app.js", "editor.js", "style.css", "history.js", "history.css"):
+    for name in ("app.js", "editor.js", "style.css", "history.js", "history.css","trial.js","trial.css"):
         with http.open(f"{origin}/static/{name}", timeout=10) as response:
             require(response.read(), f"缺少静态资源 {name}")
     demo = post("demo", {})
@@ -143,7 +143,9 @@ def verify(origin, folder):
     preset = post("presets/save", dict(name="测试模板", config=demo["config"]))
     require(post("presets/get", preset)["config"] == demo["config"], "模板回读异常")
     post("presets/delete", preset)
-    runs = [post("history/save", dict(id=demo["id"], config=demo["config"], name=n)) for n in ("初检", "复核")]
+    runs = [
+        post("history/save", dict(id=demo["id"], config=demo["config"], name=n)) for n in ("初检", "复核")
+    ]
     pair = dict(before=runs[0]["id"], after=runs[1]["id"])
     counts = post("history/compare", pair)["counts"]
     require(counts["open"] > 0 and not counts["new"] and not counts["fixed"], "历史对比不一致")
@@ -152,6 +154,25 @@ def verify(origin, folder):
     for run in runs:
         post("history/delete", {"id": run["id"]})
     print("PASS history, presets and remediation workbook", flush=True)
+    example = post("trial/demo", {})
+    request = dict(id=example["id"], mode="batch")
+    result = post("trial", request)
+    require(result["differences"] == 16 and result["matched"] == 8, "试算示例差异不一致")
+    require(post("trial", dict(request, tolerance=1))["differences"] == 11, "试算容差异常")
+    report = post("trial/xlsx", request)
+    with closing(load_workbook(BytesIO(report))) as wb:
+        require(wb.sheetnames == ["试算口径", "借据", "预期计划", "差异明细"], "试算报告缺表")
+        require(wb["差异明细"].max_row == 17 and wb["预期计划"].max_row == 9, "试算报告明细不完整")
+    first = post("trial/save", dict(request, name="贷款初检"))
+    fixed = post(
+        "trial/files", dict(files=[dict(name="预期.xlsx", data=base64.b64encode(report).decode())])
+    )
+    next_run = post("trial/save", dict(id=fixed["id"], mode="batch", name="贷款复核"))
+    compare = post("history/compare",dict(before=first["id"],after=next_run["id"]))
+    require(compare["counts"]["fixed"]==16, "试算复核结果有误")
+    for run in (first,next_run):
+        post("history/delete",dict(id=run["id"]))
+    print("PASS independent schedules, both tolerances, full workbook and 16 verified fixes",flush=True)
     for key, names, expected in (
         ("repayment", ["repayment.xlsx"], (9, 4, 3, 4, 5)),
         ("balance", ["流水.csv", "余额.csv"], (3, 1, 0, 4, 0)),

@@ -36,18 +36,21 @@ def _interest(balance, rate_bp):
     return _sql_int((balance * rate_bp + _MONTHLY_DIVISOR // 2) // _MONTHLY_DIVISOR)
 
 
+def payment_ratio(principal: int, rate_bp: int, term: int) -> tuple[int, int]:
+    """等额本息月供的精确分数。区间复核和独立试算共用公式，各自选择舍入策略。"""
+    if not rate_bp:
+        return principal, term
+    base = _MONTHLY_DIVISOR
+    power = (base + rate_bp) ** term
+    return principal * rate_bp * power, base * (power - base ** term)
+
+
 def _payment_bounds(principal, rate_bp, term):
     """与理论期供相差严格小于 1 分的整数只有向下、向上取整两个端点。"""
     if (not _nonnegative_int(principal) or principal == 0 or not _nonnegative_int(rate_bp)
             or type(term) is not int or not 1 <= term <= 600):
         return None, None
-    if rate_bp == 0:
-        floor, remainder = divmod(principal, term)
-    else:
-        # 将 (1 + r)^n 展开为整数比，消去分母后只需一次整除。
-        base = _MONTHLY_DIVISOR
-        power = (base + rate_bp) ** term
-        floor, remainder = divmod(principal * rate_bp * power, base * (power - base ** term))
+    floor, remainder = divmod(*payment_ratio(principal, rate_bp, term))
     return _sql_int(floor), _sql_int(floor + bool(remainder))
 
 

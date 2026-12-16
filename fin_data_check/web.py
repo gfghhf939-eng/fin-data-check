@@ -26,6 +26,8 @@ from .imports import import_files, MAX_FILES
 from .report import render_html
 from .rules import Rule
 from .templates import catalog, template_config
+from .trial import run_trial
+from .trial_data import example_files, fields as trial_fields
 
 _MIB = 1024 * 1024
 _MAX_DB = 32 * _MIB
@@ -37,6 +39,8 @@ _ASSETS = {
     "/static/editor.js": ("editor.js", "text/javascript"),
     "/static/history.js": ("history.js", "text/javascript"),
     "/static/history.css": ("history.css", "text/css"),
+    "/static/trial.js": ("trial.js", "text/javascript"),
+    "/static/trial.css": ("trial.css", "text/css"),
 }
 
 
@@ -193,6 +197,7 @@ class _Server(ThreadingHTTPServer):
     def __init__(self, port: int):
         self.lock = threading.Lock()
         self.databases = OrderedDict()
+        self.sheet_tables = {}
         self.history = History()
         super().__init__(("127.0.0.1", port), _Handler)
 
@@ -203,7 +208,8 @@ class _Server(ThreadingHTTPServer):
                 self._evict()
 
     def _evict(self):
-        _, (directory, _) = self.databases.popitem(last=False)
+        token, (directory, _) = self.databases.popitem(last=False)
+        self.sheet_tables.pop(token,None)
         directory.cleanup()
 
     def _load(self, name: str, data: bytes | None = None, *, sheets=None) -> dict:
@@ -222,6 +228,8 @@ class _Server(ThreadingHTTPServer):
             raise
         token = secrets.token_urlsafe(24)
         self.databases[token] = (directory, name)
+        if sheets is not None:
+            self.sheet_tables[token] = tables
         if len(self.databases) > _MAX_DATABASES:
             self._evict()
         return {"id": token, "name": name, "tables": tables, "warnings": warnings}
@@ -229,7 +237,31 @@ class _Server(ThreadingHTTPServer):
     def dispatch(self, route: str, body: dict) -> dict | bytes:
         if route == "/api/demo":
             return {**self._load("demo.db"), "config": _config(demo_config())}
-        if route == "/api/files":
+        if route in ("/api/trial", "/api/trial/xlsx", "/api/trial/save"):
+            token = body.get("id")
+            path = tables = None
+            if "id" in body:
+                if not isinstance(token, str) or token not in self.sheet_tables:
+                    raise ValueError("试算仅使用导入的 Excel 或 CSV，请重新选择文件")
+                self.databases.move_to_end(token)
+                path = Path(self.databases[token][0].name) / "data.db"
+                tables = self.sheet_tables[token]
+            trial = run_trial(body, path, tables)
+            if route.endswith("/xlsx"):
+                return trial.xlsx()
+            if route.endswith("/save"):
+                return self.history.save_trial(body, trial)
+            return trial.preview(body)
+        if route == "/api/trial/demo":
+            db = self._load("3 笔虚构借据", sheets=example_files())
+            return {**db, "schema": trial_fields(db["tables"])}
+        if route == "/api/trial/fields":
+            token = body.get("id")
+            if not isinstance(token, str) or token not in self.sheet_tables:
+                raise ValueError("表格已过期，请重新选择 Excel 或 CSV")
+            self.databases.move_to_end(token)
+            return trial_fields(self.sheet_tables[token])
+        if route in ("/api/files", "/api/trial/files"):
             inputs = body.get("files")
             if not isinstance(inputs, list) or not 1 <= len(inputs) <= MAX_FILES:
                 raise ValueError("请选择 1 至 32 个 Excel 或 CSV 文件")
@@ -239,7 +271,10 @@ class _Server(ThreadingHTTPServer):
                     raise ValueError("文件格式无效")
                 sheets.append((_filename(item.get("name")), base64.b64decode(item["data"], validate=True)))
             names = [name for name, _ in sheets]
-            return {**self._load("、".join(names), sheets=sheets), "files": names}
+            db = self._load("、".join(names), sheets=sheets)
+            if route == "/api/trial/files":
+                db["schema"] = trial_fields(db["tables"])
+            return {**db, "files": names}
         if route == "/api/database":
             name = _filename(body.get("name"))
             data = body.get("data")
@@ -371,7 +406,7 @@ class _Handler(BaseHTTPRequestHandler):
         if "Transfer-Encoding" in self.headers or len(lengths) != 1 or not lengths[0].isdigit():
             raise ValueError("请求长度无效")
         length = int(lengths[0])
-        if self.path in ("/api/database", "/api/files"):
+        if self.path in ("/api/database", "/api/files", "/api/trial/files"):
             if length > 4 * ((_MAX_DB + 2) // 3) + 8192:
                 raise _RequestError(413, "数据文件合计不可超过 32 MiB")
         elif length > _MIB:

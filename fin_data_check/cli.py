@@ -89,6 +89,39 @@ def _execute(args, out):
     return report
 
 
+def _trial(args):
+    from .trial import run_trial
+    if not 1 <= len(args.files) <= MAX_FILES:
+        raise ValueError("请选择 1 至 32 个 Excel 或 CSV 文件")
+    paths = [Path(name) for name in args.files]
+    if any(p.suffix.lower() not in (".xlsx", ".csv") for p in paths):
+        raise ValueError("试算仅使用 Excel 或 CSV 文件")
+    if sum(p.stat().st_size for p in paths) > MAX_BYTES:
+        raise ValueError("文件合计不能超过 32 MiB")
+    if args.xlsx:
+        output = Path(args.xlsx)
+        _check_output(output, None, dict(type="files", paths=args.files))
+        if output.suffix.lower() != ".xlsx":
+            raise ValueError("请指定 .xlsx 输出路径")
+    settings = {k: getattr(args, k) for k in ("basis", "annuity", "rounding", "tail", "start", "due_day")}
+    with TemporaryDirectory() as folder:
+        db = Path(folder) / "data.db"
+        tables = import_files([(p.name, p.read_bytes()) for p in paths], db)
+        result = run_trial(
+            dict(mode="batch", settings=settings, tolerance=args.tolerance, hide=args.hide_id), db, tables
+        )
+    if args.xlsx:
+        _write_report(output, result.xlsx())
+        print(f"试算报告已生成：{output.resolve()}")
+    print(
+        f"{len(result.contracts)} 笔借据，已对齐 {result.matched} / {len(result.expected)} 期，"
+        f"共 {len(result.diffs)} 处差异。请按合同口径复核。"
+    )
+    for label, count in result.counts.items():
+        print(f"{label} {count}")
+    return int(bool(result.diffs))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="fin-data-check",
@@ -102,9 +135,28 @@ def main(argv: list[str] | None = None) -> int:
     check = sub.add_parser("check", help="直接按业务模板校验 XLSX 或 CSV")
     check.add_argument("files", nargs="+", help="一个或多个文件")
     check.add_argument("--template", choices=["repayment", "balance", "customer"], required=True)
+    trial = sub.add_parser("trial", help="独立试算并逐期对比 Excel 或 CSV。借据表已映射的口径列优先。")
+    trial.add_argument("files", nargs="+", help="借据表与实际还款计划")
+    trial.add_argument("--start", help="未提供放款日列时使用，YYYY-MM-DD")
+    trial.add_argument("--due-day", type=int, help="每月还款日，默认与放款日同日")
+    trial.add_argument("--basis", choices=["monthly", "360", "365"], default="monthly", help="计息口径")
+    trial.add_argument(
+        "--annuity", choices=["discount", "monthly"], default="discount", help="按日等额本息定期供算法"
+    )
+    trial.add_argument(
+        "--rounding", choices=["half_up", "half_even", "floor"], default="half_up", help="舍入方式"
+    )
+    trial.add_argument("--tail", choices=["last", "recast"], default="last", help="末期结清或逐期重算")
+    trial.add_argument("--tolerance", type=int, choices=[0, 1], default=0, help="金额容差，单位分")
+    trial.add_argument("--hide-id", action="store_true", help="用临时序号替换借据号")
+    trial.add_argument("--xlsx", help="导出完整口径、借据、预期计划和差异")
     for command in (run, check):
-        command.add_argument("-o", "--output", default="report.html", help="HTML 报告输出路径（默认 report.html）")
-        command.add_argument("--sample", type=int, default=20, help="每类 HTML 样本上限（默认 20，0 仅统计）")
+        command.add_argument(
+            "-o", "--output", default="report.html", help="HTML 报告输出路径（默认 report.html）"
+        )
+        command.add_argument(
+            "--sample", type=int, default=20, help="每类 HTML 样本上限（默认 20，0 仅统计）"
+        )
         command.add_argument("--no-report", action="store_true", help="不生成 HTML 报告")
         command.add_argument("--xlsx", help="另存完整异常与跳过清单，不受样本数限制")
 
@@ -115,6 +167,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("rules", help="列出支持的规则类型")
 
     args = parser.parse_args(argv)
+
+    if args.command == "trial":
+        try:
+            return _trial(args)
+        except (OSError, ValueError) as exc:
+            print(f"试算未完成：{exc}",file=sys.stderr)
+            return 2
 
     if args.command == "web":
         from .web import serve

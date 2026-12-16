@@ -1,5 +1,6 @@
 import { createEditor, RULE_NAMES } from "./editor.js";
 import { createHistory } from "./history.js";
+import { createTrial } from "./trial.js";
 
 const $ = id => document.getElementById(id);
 const statusNames = {pass:"通过", fail:"失败", warn:"警告", error:"执行错误", skipped:"无法复核"};
@@ -27,7 +28,7 @@ document.querySelectorAll("[data-icon]").forEach(el => el.outerHTML = icon(el.da
 const btn = (action, text, glyph, cls="", attr="") =>
   `<button type="button" class="btn ${cls}" data-action="${action}" ${attr}>${glyph ? icon(glyph) : ""}${text}</button>`;
 const badge = status => `<span class="badge ${status}">${icon(status)}${statusNames[status]}</span>`;
-const page = () => ["rules", "source", "history"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "home";
+const page = () => ["rules", "source", "history", "trial"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "home";
 const types = Object.keys(statusNames);
 const state = {
   db:null, demo:false, config:{title:"数据校验报告", mask_columns:[], rules:[]},
@@ -64,6 +65,7 @@ async function task(fn) {
   document.body.classList.add("busy");
   $("list").inert = true;
   $("history").inert = true;
+  $("trial").inert = true;
   try { await fn(); }
   catch (err) { showError(err); }
   finally {
@@ -71,6 +73,7 @@ async function task(fn) {
     document.body.classList.remove("busy");
     $("list").inert = false;
     $("history").inert = false;
+    $("trial").inert = false;
     render();
   }
 }
@@ -149,6 +152,12 @@ function render() {
     else a.removeAttribute("aria-current");
   });
   $("history").hidden = view!=="history";
+  $("trial").hidden = view!=="trial";
+  if (view==="trial") {
+    for (const id of ["source","overview","list"]) $(id).hidden=true;
+    trial.render();
+    return;
+  }
   if (view==="history") {
     for (const id of ["source","overview","list","demoTag"]) $(id).hidden=true;
     archive.render();
@@ -451,11 +460,14 @@ function help() {
     <h3>2. 选择业务模板</h3><p>在模板中心选择还款计划、流水余额对账或客户资料。确认表名、字段和单位后点击「应用并校验」。也可在「规则配置」新建规则或导入可信 YAML。导入只读取规则与字段映射。刷新会重置工作台，请先保存模板或导出 YAML。</p>
     <h3>3. 查看结果</h3><p>点击规则行查看原因和修复建议。无法复核表示缺少前置数据或没有适用记录。发现异常时优先显示失败或警告，并保留跳过数量。执行错误表示校验未完成。</p>
     <h3>4. 导出结果</h3><p>HTML 报告只保留设置中指定的样本。导出异常 Excel 会对临时副本重新执行所有规则，包含全部异常和跳过明细，忽略样本上限和页面筛选。分享前请检查脱敏设置。</p>
-    <h3>5. 跟踪整改</h3><p>在规则配置中保存模板。初检后点击「保存到历史」，修正原文件并重新导入，沿用相同规则再保存一次。在「校验历史」选择同一业务的两个批次，对比异常并导出整改报告。只有再次明确通过的记录才算已修复。</p></article>`);
+    <h3>5. 跟踪整改</h3><p>在规则配置中保存模板。初检后点击「保存到历史」，修正原文件并重新导入，沿用相同规则再保存一次。在「校验历史」选择同一业务的两个批次，对比异常并导出整改报告。只有再次明确通过的记录才算已修复。</p>
+    <h3>6. 贷款试算</h3><p>单笔模式输入元和年利率百分数，或批量导入借据和实际计划。文件统一用分和基点。核对计息、定期供算法、舍入和尾差后再对比。网页只列差异，Excel 含完整预期计划。出现差异时请先复核合同口径。</p></article>`);
 }
 const archive = createHistory({$, state, esc, btn, modal, notify, post, task, invalidate, download, badge});
+const trial = createTrial({$, state, esc, btn, modal, notify, post, task, download, encode, archive});
 const actions = {
   ...archive.actions,
+  ...trial.actions,
   templates:()=>task(openTemplates),
   xlsx:()=>task(async()=>{
     const data=await post("xlsx",{id:state.db.id,config:state.config});

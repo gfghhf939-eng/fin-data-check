@@ -89,6 +89,7 @@ export function createHistory({$, state, esc, btn, modal, notify, post, task, in
   async function detail(id) {
     const {run,rules}=await post("history/detail",{id});
     modal("批次详情",`<h2>${esc(run.name)}</h2>
+      ${run.kind==="trial"?`<p class="archive-info">贷款试算 · 容差 ${run.tolerance} 分<br>${run.policies.map(esc).join("<br>")}</p>`:""}
       <p class="archive-info">${esc(when(run))} · 已通过 ${run.passed} / ${run.total} 条规则 · ${run.labels?"保留未脱敏定位字段":"仅保留定位编码"}</p>
       <div class="scroll run-detail"><table><thead><tr><th>规则名称</th><th>状态</th><th>已校验</th><th>异常</th><th>跳过</th><th>定位字段</th></tr></thead>
         <tbody>${rules.map(r=>`<tr><td>${esc(r.name)}</td><td>${badge(r.status)}</td><td>${r.checked==null?"未知":fmt(r.checked)+" "+esc(r.unit)}</td>
@@ -138,7 +139,7 @@ export function createHistory({$, state, esc, btn, modal, notify, post, task, in
 
   function results() {
     if (!before) return `<section class="panel history-empty"><h2>还需要一次相同规则的校验</h2>
-      <p>修正数据并重新导入，使用同一模板校验后保存。两个批次的规则、映射字段和定位方式需要一致。</p></section>`;
+      <p>${after.kind==="trial"?"修正实际计划后重新对比并保存。借据参数、试算算法、舍入方式、尾差和容差须保持一致。":"修正数据并重新导入，使用同一模板校验后保存。两个批次的规则、映射字段和定位方式需要一致。"}</p></section>`;
     if (!comparison) return "";
     const {rows,counts,total,page,limit}=comparison;
     const pages=Math.max(1,Math.ceil(total/limit));
@@ -178,11 +179,11 @@ export function createHistory({$, state, esc, btn, modal, notify, post, task, in
       <h2>选择对比批次</h2>
       <label>复核批次<select id="afterRun">${runs.map(r=>option(r,after)).join("")}</select></label>
       <label>基准批次<select id="beforeRun" ${before?"":"disabled"}>${earlier().map(r=>option(r,before)).join("")||"<option>暂无更早的可比批次</option>"}</select></label>
-      <small>基准仅列出更早保存且规则一致的批次。</small></div>
+      <small>${after.kind==="trial"?"仅列出相同借据参数、算法、口径和容差的早期试算。":"基准仅列出更早保存且规则一致的批次。"}</small></div>
       <div class="trend">${trend()}</div></div>
       ${results()}
       <section class="panel run-list"><h2>全部批次 <small>共 ${runs.length} 次</small></h2>
-        ${runs.map(r=>`<div class="run-row"><div><strong>${esc(r.name)}</strong><small>${esc(when(r))} · ${r.total} 条规则</small></div>
+        ${runs.map(r=>`<div class="run-row"><div><strong>${esc(r.name)}</strong><small>${esc(when(r))} · ${r.kind==="trial"?"贷款试算 · 容差 "+r.tolerance+" 分":r.total+" 条规则"}</small></div>
         <span>通过率 ${rate(r)}%</span><span>异常 ${fmt(r.bad)}</span><span>跳过 ${fmt(r.skipped)}</span>
         <div class="run-links">${btn("runDetail","详情","","plain",attr(r.id))}${btn("removeRun","删除","","plain",attr(r.id))}</div></div>`).join("")}
       </section>`;
@@ -213,5 +214,5 @@ export function createHistory({$, state, esc, btn, modal, notify, post, task, in
       notify("已导出全部分类和规则对比，包含负责人、处理备注两列。");
     })
   };
-  return {render,actions};
+  return {render,actions,refresh};
 }

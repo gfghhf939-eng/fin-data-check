@@ -1,0 +1,182 @@
+# 数据校验、YAML 规则与命令行
+
+[← 返回项目首页](../README.md) · [更新记录](../CHANGELOG.md)
+
+下面的命令从项目根目录执行。独立贷款试算的参数见[试算与原因分析](trial.md)。
+
+## 命令行演示
+
+导入文件可直接使用模板，命令行自动匹配与网页一致。需要手动匹配时，先在网页应用模板，再到“规则配置”导出 YAML。导出文件保留 `template` 和 `mapping`，`database.type` 为 `files` 时，`database.paths` 按命令运行目录解析。将配置和原始文件放在同一目录运行，或手动修改路径。
+
+```bash
+python -m fin_data_check check examples/repayment.xlsx --template repayment --xlsx reports/issues.xlsx -o reports/plan.html
+python -m fin_data_check check examples/流水.csv examples/余额.csv --template balance --no-report --xlsx reports/对账.xlsx
+python -m fin_data_check check examples/客户资料.csv --template customer --xlsx reports/客户异常.xlsx
+python -m fin_data_check run checks.yaml --xlsx reports/issues.xlsx
+```
+
+在项目根目录执行以下命令。第一次运行时生成虚构的演示库，已有 `examples/demo.db` 就跳过第二步。
+
+```bash
+python -m pip install .
+python examples/make_demo_db.py
+python -m fin_data_check run examples/demo.yaml -o report.html
+```
+
+用浏览器打开 `report.html`。**演示故意放入了异常，预期退出码是 1**。12 条规则中，3 条通过、9 条失败、0 条警告、0 条执行错误。可以试着筛选“失败”，搜索“对账”，再展开这一条规则。
+
+| 客户号 | 流水合计 | 汇总余额 | 差额（流水减余额） | 原因 |
+| --- | ---: | ---: | ---: | --- |
+| C003 | 2,000.00 | 2,500.00 | −500.00 | 金额不符 |
+
+完整示例见 [demo.yaml](../examples/demo.yaml)，数据来源见 [make_demo_db.py](../examples/make_demo_db.py)。生成脚本会拒绝覆盖已有文件。
+
+![在离线报告中按失败状态和对账关键词定位 C003 的差额](report.png)
+
+## 编写 YAML 配置
+
+将下方内容保存为 `check.local.yaml`，修改库路径和表字段，再执行 `fin-data-check run check.local.yaml -o reports/check.html`。相对路径按运行命令时的工作目录解析。
+
+```yaml
+title: 账户与流水核对
+database:
+  type: sqlite
+  path: examples/demo.db
+
+mask_columns: [name, id_card, phone]
+
+rules:
+  - name: 客户姓名不能为空
+    type: not_null
+    table: customer
+    column: name
+
+  - name: 正常账户余额不能为负
+    type: range
+    table: account
+    column: balance
+    min: 0
+    where: "status = '正常'"
+
+  - name: 流水汇总与客户余额对账
+    type: cross_table_sum
+    table: account_flow
+    group_by: customer_id
+    sum_column: amount
+    ref_table: customer_balance
+    ref_key: customer_id
+    ref_column: balance
+    tolerance: 0.01
+```
+
+### 对账时怎样判断异常
+
+- `where` 先筛选明细，`ref_where` 先筛选汇总。核对某个账期时，按各自表的日期字段分别设置条件，确保两边范围一致。
+- 按 `group_by` 汇总后，任一侧缺少对应记录都会报错，包括只有汇总且余额为零的情况。汇总键重复或金额为 NULL 也会标记异常。
+- `tolerance` 默认为 0，不能为负。两侧都有有效金额时，只有差额绝对值**大于**容差才失败。工具不会先把差额四舍五入到分。
+- 展开样本可见 `key_value`、`detail_sum`、`summary_value`、`diff` 和 `issue`。缺一侧记录时以零计算差额。金额为空、金额非数字或汇总键重复时，差额为 NULL。
+
+### SQLite 如何检查数值
+
+`range` 和 `cross_table_sum` 都按数值处理整数、有限实数及完整的十进制文本，接受两端空白、正负号、小数和科学计数法。空串、纯空白、`12元`、`NaN`、`Infinity`、全角数字和二进制内容都会被标为异常。`range` 跳过 NULL，对账会报告金额为空。明细中只要有一条非法金额，整组就无法通过对账。
+
+| 检查 | 数据 | 结果 |
+| --- | --- | --- |
+| 范围 `[2, 10]` | TEXT 列中的 `'9'` 和 `'100'` | 仅 `'100'` 超出范围 |
+| 对账，容差 0 | 明细 `10`、`'abc'`，汇总 `10` | 明细金额非数字 |
+| 对账，容差 0 | 明细 `0.1`、`0.2`，汇总 `0.3` | 通过 |
+| 对账，容差 `0.01` | 明细 `0.1`、`0.2`，汇总 `0.29` | 通过，差额刚好等于容差 |
+| 对账，容差 `0.01` | 明细 `0.30000001`，汇总 `0.29` | 金额不符，差额 `0.01000001` |
+
+对账按每笔金额的十进制值累加、相减和比较。REAL 按读出的浮点数的十进制表示处理，写入数据库之前或写入过程中已经丢失的精度无法恢复。精确到分时，推荐两边统一存整数分，也可以用十进制文本。高精度的 YAML 上下限和容差请加引号，例如 `tolerance: '0.0099999999999999999'`。
+
+为限制极端指数的计算量，数字文本去掉两端空白后最多 2080 个字符，整数和小数部分展开后各最多 1024 位。报告中的 `fdc_sum`、`fdc_diff`、`fdc_outside` 是工具在本次 SQLite 连接上注册的函数。自行执行这些 SQL 时需先调用 `fin_data_check.sqlite_numbers.register_sqlite_functions(conn)`。MySQL 使用数据库原生运算，建议金额列使用 `DECIMAL` 或整数分。
+
+## 规则速查
+
+| 类型 | 检查内容 | 主要参数 |
+| --- | --- | --- |
+| `not_null` | 查找 NULL 或空字符串 | `table`、`column` |
+| `unique` | 按重复的键分组计数，NULL 也参与分组 | `table`，再选 `column` 或非空列表 `columns` |
+| `range` | 数值范围，两端均包含 | `table`、`column`、`min` 或 `max` |
+| `enum` | 值必须在给定集合内 | `table`、`column`、`values`（非空列表，不能含 NULL） |
+| `regex` | Python 正则搜索，`^…$` 格式按整串匹配 | `table`、`column`、`pattern` |
+| `length` | 按字符数检查长度 | `table`、`column`、`min`、`max` 或 `exact` |
+| `foreign_key` | 本表字段值在参照表存在 | `table`、`column`、`ref_table`、`ref_column` |
+| `cross_table_sum` | 对比每组明细合计和唯一一条汇总金额 | 见上方配置 |
+| `custom_sql` | 默认期望 0 行。设置 `expect` 时必须恰好返回 1 行 1 列 | `sql`，可选 `expect` 或 `audit` |
+
+`range`、`enum`、`regex`、`length` 和 `foreign_key` 都跳过 NULL。`regex` 也跳过空字符串。必填字段应同时配置 `not_null`。唯一性和对账按异常组计数，其他多行查询按异常行计数。
+
+手机号推荐写成 `pattern: '^1[3-9][0-9]{9}\Z'`，末尾换行和全角数字都无法通过。旧配置中以 `^` 开头、以未转义的 `$` 结尾的表达式按完整字段匹配。此类表达式若包含 `\d`，字段中的十进制数字必须是半角数字。`\w` 仍能匹配汉字。其余表达式沿用 Python 的 `re.search` 语义。
+
+每条规则都可以写 `name`、`description` 和 `severity`。默认级别为 `error`。表名和列名支持中文及全角括号，如 `金额（元）`。内置规则可用 `where` 过滤本表。`custom_sql` 直接在查询中写条件，`SELECT` 或 `WITH` 前可写多行 `--` 或 `/* … */` 注释。
+
+同一层的 YAML 键不能重复。联表查询返回多个同名列时，请用 `AS` 区分各列，否则工具会提示执行错误。网页导入不支持 YAML 别名，导出的 `database.path` 只保留所选文件名。用命令行执行导出的配置时，请检查路径是否正确。
+
+## 怎么看校验数量和跳过数量
+
+已校验数包含确认异常的记录。按行、分组或单值分别计数，不能跨规则相加当作客户数。`where` 排除的行不进入统计。
+
+- 确认异常优先显示“失败”或“警告”。规则既有异常又有跳过记录时，点击“含跳过”也能找到它。
+- 没有确认异常，但有记录缺少前置数据，或没有适用记录时，显示“无法复核”。例如只有等额本息时，等额本金公式没有适用记录。此时跳过数为 0，详情会注明原因。
+- 执行错误意味着查询未完成。普通 `custom_sql` 只能知道返回了多少条异常，无法推算总量，会显示“校验总量未知”。`expect` 计为 1 项。
+- 要逐行核算自定义 SQL，可用 `audit: true`，让查询返回所有适用记录，最后一列命名为 `fdc_status`，值为 `pass`、`fail` 或 `skip`。可添加 `reason`、`skip_reason`、`suggestion` 和 `unit`。可参考 [还款模板](../templates/repayment_plan/check.yaml)。`audit` 与 `expect` 不能同时使用。
+
+## 业务规则模板
+
+**[还款计划校验](../templates/repayment_plan/README.md)** 自 v0.3.2 提供。模板用 16 条规则复核等额本息和等额本金，包括日期、期次、本金余额、利息、期供及空批次。示例含 4 组正常借据和 13 组虚构异常。此模板要求 SQLite 3.25+。
+
+在源码根目录生成演示库并运行校验。预期有 3 条通过、12 条失败、1 条警告，退出码为 1。
+
+```bash
+python templates/repayment_plan/make_data.py
+python -m fin_data_check run templates/repayment_plan/check.yaml -o reports/repayment.html
+```
+
+也可以在工作台选择 `templates/repayment_plan/repay.db`，然后导入同目录的 [check.yaml](../templates/repayment_plan/check.yaml)。升级时请一起替换程序和模板。旧版 YAML 中的自定义 SQL 不会自动更新。
+
+## 命令行与自动化
+
+```bash
+fin-data-check rules
+fin-data-check --version
+fin-data-check run examples/demo.yaml --sample 5 -o reports/check.html
+fin-data-check run examples/demo.yaml --sample 0
+fin-data-check run examples/demo.yaml --no-report
+```
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 没有阻断性异常，可能有警告或无法复核的规则 |
+| `1` | 至少一条 `error` 级规则查出了异常数据 |
+| `2` | 配置、连接、执行或报告写入出错，优先于 `1` |
+
+单条 SQL 执行出错后会继续检查后续规则。即使出错的规则是 `warn` 级，也会返回 `2`。已经得到的结果仍会写进报告。
+
+- `--sample N` 限制每条规则的异常样本、跳过样本各最多 N 条，默认 20。设为 0 时 HTML 仅显示统计与说明。筛选和折叠只改变显示，HTML 文件中仍包含生成时保留的样本。
+- `--xlsx 文件名.xlsx` 显式导出完整的异常和跳过明细，**即使样本数为 0 也会导出明细**。网页导出会在同一个本机副本上重新执行所有规则，忽略页面筛选。输出沿用列脱敏，源字段写为文本，二进制内容只记录大小。若含执行错误或清单超限会中止导出，不会截取前几行冒充完整结果。明细合计限 5 万条、50 万个源字段值、约 1200 万个源字符，每张表最多 512 列。
+- `--no-report` 关闭 HTML 输出，仍可指定 `--xlsx`。生成报告时会创建父目录，并先写临时文件再替换旧报告。输出路径不能指向 YAML 配置、表格输入、SQLite 数据库或其事务日志。
+- 引擎每批读取 512 行，MySQL 使用非缓冲游标。`--sample` 限制内存中的样本数，数据库仍需完成查询和分组，正则校验仍要读取所有候选行。
+
+## MySQL 和敏感字段
+
+在源码根目录运行 `python -m pip install ".[mysql]"`。在操作系统或 CI 中设置密码环境变量 `FIN_DB_PASSWORD`，然后替换配置中的 `database` 段。
+
+```yaml
+database:
+  type: mysql
+  host: 127.0.0.1
+  port: 3306
+  user: readonly_user
+  password_env: FIN_DB_PASSWORD
+  database: your_db
+```
+
+`password_env` 和原有的 `password` 只能选一个。环境变量缺失或为空时会停止连接。SQLite 以只读模式打开，MySQL 连接会请求只读事务。请使用只读账号，并只运行可信配置，`where`、`ref_where` 和 `custom_sql` 中的 SQL 会交给数据库执行。
+
+**分享报告前请先检查内容。** `mask_columns` 是可选的顶层字段，默认不隐藏。它按查询结果中的列名匹配，忽略大小写，将非空值替换为 `****`。NULL 和空字符串保留，便于定位缺失值。
+
+- 如果使用自定义别名，或对账分组键需要隐藏，请把相应的结果列名（例如 `key_value`）也加入列表。
+- 列脱敏不处理规则说明、数据库路径、SQL 文本和错误消息。不要在这些位置写入密码或真实身份信息。
+- 请勿提交包含真实数据的库文件、配置或报告。`*.local.yaml`、`reports/` 和默认的 `report.html` 已加入 `.gitignore`。

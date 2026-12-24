@@ -10,7 +10,7 @@ from importlib.resources import files
 
 from .imports import quote
 from .loan import ANNUITY, BASIS, ROUNDING, TAIL, Loan, Policy
-from .templates import _match, _normalize, catalog
+from .templates import _TABLES, _match, _normalize, catalog
 
 EXTRA = {
     "start": ["放款日", "放款日期", "loan_date", "start_date"],
@@ -35,6 +35,22 @@ def example_files():
 def fields(tables):
     entry = next(c for c in catalog(tables) if c["key"] == "repayment")
     for t in entry["tables"]:
+        required = list(t["fields"])
+        for k in required:
+            aliases = _TABLES[t["key"]][1][k]
+            if k.endswith("_amt"):
+                options = aliases + [a.replace("（分）", "（元）") for a in aliases]
+            elif k == "rate_bp":
+                options = aliases + ["年利率（%）", "年利率（百分数）", "利率（%）"]
+            else:
+                continue
+            for name, cols in tables.items():
+                t["matches"][name][k] = _match(cols, k, options)
+        spec = entry["mapping"][t["key"]]
+        if not spec["source"]:
+            full = [n for n in tables if all(t["matches"][n][k] for k in required)]
+            if len(full) == 1:
+                spec["source"] = full[0]
         if t["key"] == "loan":
             t["fields"].update({k: names[0] for k, names in EXTRA.items()})
             for name, cols in tables.items():
@@ -45,7 +61,7 @@ def fields(tables):
     return {"tables": entry["tables"], "mapping": entry["mapping"], "optional": list(EXTRA)}
 
 
-def _rows(db, tables, spec, schema):
+def _rows(db, tables, spec, schema, amount_unit, rate_unit):
     if not isinstance(spec, dict):
         raise ValueError(f"请选择{schema['label']}及对应字段")
     name, cols = spec.get("source"), spec.get("columns")
@@ -61,15 +77,40 @@ def _rows(db, tables, spec, schema):
         if source in use.values():
             raise ValueError(f"「{name}」中的「{source}」重复匹配")
         unit = _normalize(source)
-        if field.endswith("_amt") and unit.endswith("元") or field == "rate_bp" and "%" in unit:
-            raise ValueError(f"「{source}」单位不符，金额用整数分，年利率用基点")
+        if field.endswith("_amt"):
+            if unit.endswith(("万元", "千元", "角", "厘")):
+                raise ValueError(f"「{source}」单位不支持，请统一换成元或分")
+            if (unit.endswith("元") and amount_unit != "yuan") or (
+                unit.endswith("分") and amount_unit != "fen"
+            ):
+                raise ValueError(f"「{source}」与金额单位不符，请统一选用元或分")
+        if field == "rate_bp":
+            if (("%" in unit or "百分" in unit) and rate_unit != "percent") or (
+                unit.endswith(("bp", "bps", "基点")) and rate_unit != "bp"
+            ):
+                raise ValueError(f"「{source}」与年利率单位不符，请核对百分数或基点")
+            if "‰" in unit or "千分" in unit:
+                raise ValueError(f"「{source}」单位不支持，请使用百分数或基点")
         use[field] = source
     select = ", ".join(quote(c) for c in use.values())
     limit = MAX_PLAN if schema["key"] == "loan" else MAX_ACTUAL
     for n, row in enumerate(db.execute(f"SELECT {select} FROM {quote(name)}"), 1):
         if n > limit:
             raise ValueError(f"「{name}」超过 {limit} 行，请拆分后重试")
-        yield dict(zip(use, row))
+        record = dict(zip(use, row))
+        for k, v in record.items():
+            if k == "rate_bp" and isinstance(v, str) and v.endswith(("%", "％")):
+                if rate_unit != "percent":
+                    raise ValueError(f"「{name}」第 {n} 条含百分号，请将年利率单位选为百分数")
+                v = v[:-1]
+            if (k.endswith("_amt") and amount_unit == "yuan") or (k == "rate_bp" and rate_unit == "percent"):
+                try:
+                    record[k] = _scaled(v, use[k])
+                except ValueError as exc:
+                    if schema["key"] == "loan" or (isinstance(v, str) and re.fullmatch(r"\d+(\.\d+)?", v)):
+                        raise ValueError(f"「{name}」第 {n} 条 · {exc}") from exc
+                    # 实际计划中空白或非数字保留给逐字段格式检查。
+        yield record
 
 
 def integer(value, name):
@@ -169,7 +210,13 @@ def read_inputs(body, path=None, tables=None):
     if path is None:
         if mode == "batch":
             raise ValueError("请导入借据表和实际计划表")
-        return contracts, None
+        return contracts, None, {}, {}
+    amount_unit = body.get("amount_unit", "fen")
+    rate_unit = body.get("rate_unit", "bp")
+    if amount_unit not in ("fen", "yuan") or rate_unit not in ("bp", "percent"):
+        raise ValueError("金额单位仅支持分、元，年利率单位仅支持基点、百分数")
+    units = {"amount": "金额用元" if amount_unit == "yuan" else "金额用分"}
+    sources = {}
     schema = fields(tables)
     mapping = body.get("mapping", schema["mapping"])
     if not isinstance(mapping, dict):
@@ -179,10 +226,14 @@ def read_inputs(body, path=None, tables=None):
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
         if mode == "batch":
-            contracts = _contracts(_rows(db, tables, mapping.get("loan"), loan_schema), settings)
+            contracts = _contracts(
+                _rows(db, tables, mapping.get("loan"), loan_schema, amount_unit, rate_unit), settings
+            )
+            units["rate"] = "年利率用百分数" if rate_unit == "percent" else "年利率用基点"
+            sources = {k: v[0] for k, v in EXTRA.items() if mapping["loan"]["columns"].get(k)}
             if isinstance(mapping.get("repay_plan"), dict) and mapping["loan"]["source"] == mapping[
                 "repay_plan"
             ].get("source"):
                 raise ValueError("借据表与实际计划表须分开")
-        actual = list(_rows(db, tables, mapping.get("repay_plan"), plan_schema))
-    return contracts, actual
+        actual = list(_rows(db, tables, mapping.get("repay_plan"), plan_schema, amount_unit, rate_unit))
+    return contracts, actual, sources, units

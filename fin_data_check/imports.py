@@ -9,6 +9,7 @@ import sqlite3
 import zipfile
 from contextlib import closing
 from datetime import date, datetime, time
+from decimal import Decimal
 from pathlib import Path
 
 MAX_BYTES = 32 * 1024 * 1024
@@ -43,7 +44,7 @@ def _csv_rows(data: bytes):
         raise ValueError(f"CSV 第 {reader.line_num} 行格式有误，请检查引号或过长字段") from e
 
 
-def _excel_cell(cell):
+def _excel_cell(cell, allow_percent=False):
     v = cell.value
     if v is None or v == "":
         return None
@@ -60,6 +61,8 @@ def _excel_cell(cell):
             raise ValueError(f"{cell.coordinate} 数字过长或无效，请从原始来源按文本导入长编号和高精度金额")
         fmt = cell.number_format or ""
         if "%" in fmt:
+            if allow_percent:
+                return format((Decimal(str(v)) * 100).normalize(), "f") + "%"
             raise ValueError(f"{cell.coordinate} 是百分比，请先转换成模板要求的单位，例如 12% 写成 1200 基点")
         if re.fullmatch("0{2,128}", fmt) and int(v) == v:
             return str(int(v)).zfill(len(fmt))
@@ -67,16 +70,16 @@ def _excel_cell(cell):
     return str(v)
 
 
-def _excel_rows(sheet):
+def _excel_rows(sheet, allow_percent=False):
     # 部分导出器写错 dimension，不能据此截断尾行或尾列。
     sheet.reset_dimensions()
     for n, row in enumerate(sheet.iter_rows(), 1):
         if n > MAX_ROWS + 1 or len(row) > MAX_COLS:
             raise ValueError(f"工作表超出 {MAX_ROWS} 行或 {MAX_COLS} 列，请删除多余格式或分批导入")
-        yield n, [_excel_cell(cell) for cell in row]
+        yield n, [_excel_cell(cell, allow_percent) for cell in row]
 
 
-def _sheets(filename, data):
+def _sheets(filename, data, allow_percent=False):
     suffix = Path(filename).suffix.lower()
     if suffix == ".csv":
         yield Path(filename).stem, _csv_rows(data)
@@ -95,7 +98,7 @@ def _sheets(filename, data):
             if len(book.worksheets) > MAX_FILES:
                 raise ValueError("最多支持 32 张工作表")
             for sheet in book.worksheets:
-                yield sheet.title, _excel_rows(sheet)
+                yield sheet.title, _excel_rows(sheet, allow_percent)
     except ValueError:
         raise
     except Exception as e:
@@ -143,7 +146,7 @@ def _load_table(db, tables, name, rows, budget, *, csv_file):
         raise ValueError("CSV 为空，缺少表头")
 
 
-def import_files(files: list[tuple[str, bytes]], path: Path) -> dict:
+def import_files(files: list[tuple[str, bytes]], path: Path, *, allow_percent=False) -> dict:
     if not 1 <= len(files) <= MAX_FILES or sum(len(data) for _, data in files) > MAX_BYTES:
         raise ValueError("请选择 1 至 32 个文件，合计不超过 32 MiB")
     tables, budget = {}, [0, 0]
@@ -153,7 +156,7 @@ def import_files(files: list[tuple[str, bytes]], path: Path) -> dict:
             for filename, data in files:
                 name = ""
                 try:
-                    with closing(_sheets(filename, data)) as sheets:
+                    with closing(_sheets(filename, data, allow_percent)) as sheets:
                         for name, rows in sheets:
                             _load_table(db, tables, name, rows, budget,
                                         csv_file=filename.lower().endswith(".csv"))

@@ -90,6 +90,7 @@ def _execute(args, out):
 
 
 def _trial(args):
+    from .diagnosis import STATUS
     from .trial import run_trial
     if not 1 <= len(args.files) <= MAX_FILES:
         raise ValueError("请选择 1 至 32 个 Excel 或 CSV 文件")
@@ -103,13 +104,21 @@ def _trial(args):
         _check_output(output, None, dict(type="files", paths=args.files))
         if output.suffix.lower() != ".xlsx":
             raise ValueError("请指定 .xlsx 输出路径")
-    settings = {k: getattr(args, k) for k in ("basis", "annuity", "rounding", "tail", "start", "due_day")}
+    settings = {k: getattr(args, k) for k in ("basis", "annuity", "rounding", "tail", "start", "due_day")
+                if getattr(args, k) is not None}
     with TemporaryDirectory() as folder:
         db = Path(folder) / "data.db"
-        tables = import_files([(p.name, p.read_bytes()) for p in paths], db)
+        tables = import_files([(p.name, p.read_bytes()) for p in paths], db, allow_percent=True)
         result = run_trial(
-            dict(mode="batch", settings=settings, tolerance=args.tolerance, hide=args.hide_id), db, tables
+            dict(mode="batch", settings=settings, tolerance=args.tolerance, hide=args.hide_id,
+                 amount_unit=args.amount_unit, rate_unit=args.rate_unit), db, tables
         )
+    print("输入单位：" + "，".join(result.units.values()))
+    if result.sources:
+        print("采用借据表中的" + "、".join(result.sources.values()) + "。")
+        for key in result.sources:
+            if key in settings:
+                print(f"提示：--{key.replace('_', '-')} {settings[key]} 未生效，表内字段优先。", file=sys.stderr)
     if args.xlsx:
         _write_report(output, result.xlsx())
         print(f"试算报告已生成：{output.resolve()}")
@@ -119,13 +128,22 @@ def _trial(args):
     )
     for label, count in result.counts.items():
         print(f"{label} {count}")
+    if args.explain and result.diffs:
+        print("原因分析 · 仅供核对合同，未修改试算结果")
+        for f in result.findings:
+            print(f"[{STATUS[f.status]}] {f.loan_id} · {f.title} · {f.differences} 项差异")
+            print(f"  {f.evidence}")
+            if f.alternatives:
+                residual = f"仍有 {f.remaining} 项非零金额差，在容差内" if f.remaining else f"{f.periods} 期逐项吻合"
+                print(f"  候选：{' / '.join(f.alternatives)}。{residual}。")
+            print(f"  {f.suggestion}")
     return int(bool(result.diffs))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="fin-data-check",
-        description="轻量级中文数据校验工具：YAML 写规则，批量校验，输出 HTML 报告。",
+        description="独立试算贷款并分析逐期差异，校验 Excel、CSV 和数据库，导出 Excel 与 HTML 报告。",
     )
     parser.add_argument("--version", action="version", version=f"fin-data-check {__version__}")
     sub = parser.add_subparsers(dest="command")
@@ -139,14 +157,17 @@ def main(argv: list[str] | None = None) -> int:
     trial.add_argument("files", nargs="+", help="借据表与实际还款计划")
     trial.add_argument("--start", help="未提供放款日列时使用，YYYY-MM-DD")
     trial.add_argument("--due-day", type=int, help="每月还款日，默认与放款日同日")
-    trial.add_argument("--basis", choices=["monthly", "360", "365"], default="monthly", help="计息口径")
+    trial.add_argument("--basis", choices=["monthly", "360", "365"], help="默认按月，表内口径优先")
     trial.add_argument(
-        "--annuity", choices=["discount", "monthly"], default="discount", help="按日等额本息定期供算法"
+        "--annuity", choices=["discount", "monthly"], help="按日等额本息定期供算法，默认折现"
     )
     trial.add_argument(
-        "--rounding", choices=["half_up", "half_even", "floor"], default="half_up", help="舍入方式"
+        "--rounding", choices=["half_up", "half_even", "floor"], help="舍入方式，默认四舍五入"
     )
-    trial.add_argument("--tail", choices=["last", "recast"], default="last", help="末期结清或逐期重算")
+    trial.add_argument("--tail", choices=["last", "recast"], help="默认末期结清，可选逐期重算")
+    trial.add_argument("--amount-unit", choices=["fen", "yuan"], default="fen", help="两表金额单位，默认分")
+    trial.add_argument("--rate-unit", choices=["bp", "percent"], default="bp", help="年利率单位，默认基点")
+    trial.add_argument("--explain", action="store_true", help="逐笔列出可能原因、证据及核对建议")
     trial.add_argument("--tolerance", type=int, choices=[0, 1], default=0, help="金额容差，单位分")
     trial.add_argument("--hide-id", action="store_true", help="用临时序号替换借据号")
     trial.add_argument("--xlsx", help="导出完整口径、借据、预期计划和差异")

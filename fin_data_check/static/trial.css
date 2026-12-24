@@ -50,6 +50,25 @@
 .trial-empty,.trial-ok { padding:54px 30px; text-align:center }
 .trial-ok { color:var(--green) }
 .trial-empty p { max-width:375px; color:var(--muted); margin:12px auto 20px }
+.reasons { margin-bottom:18px; padding:18px 20px 6px }
+.reasons .btn, .trial-focus .btn { font-size:12px }
+.reason-caption { font-size:12px; color:var(--muted); margin:6px 0 13px }
+.reason-card { border-top:1px solid var(--line); padding:13px 0 14px; font-size:13px; overflow-wrap:anywhere }
+.reason-heading { display:flex; align-items:center; gap:9px; flex-wrap:wrap; margin-bottom:5px }
+.reason-heading strong { font-size:14px; font-weight:600 }
+.reason-heading b { font-weight:650; letter-spacing:.2px }
+.reason-heading button { margin-left:auto }
+.reason-label { font-size:11px; padding:2px 8px; border-radius:5px; color:#905017; background:#fff2e1 }
+.exact .reason-label { background:#e1f5ec; color:#07634c }
+.tolerant .reason-label,.ambiguous .reason-label { background:#edf0fc; color:#4d589d }
+.reason-card p { font-size:13px; color:#384f58 }
+.reason-alt { font-weight:600; color:var(--green); margin:3px 0 }
+.reason-card small { display:block; margin-top:2px; line-height:1.6 }
+.reasons .trial-pages { border-top:1px solid var(--line); padding-inline:0 }
+.trial-focus { margin:10px 18px; font-size:13px; display:flex; flex-wrap:wrap; gap:10px; overflow-wrap:anywhere }
+.trial-units { margin-bottom:10px }
+#trialUnitNote { font-size:13px; color:var(--green) }
+#trialDifferences { scroll-margin-block:12px }
 @media(min-width:761px) and (max-width:1049px) {
   .top nav { gap:14px; margin-left:20px; font-size:13px }
   .connection { display:none }
@@ -60,6 +79,10 @@
   .trial-grid { gap:10px }
 }
 @media(max-width:760px) {
+  .reasons { padding:14px 14px 3px }
+  .reason-heading { gap:6px }
+  .reason-heading strong { order:2; width:100% }
+  .reason-heading b { max-width:44% }
   #trial { grid-template-columns:minmax(0,1fr); gap:15px }
   .trial-setup,.trial-summary { padding:16px }
   .trial-results .trial-line,.trial-pages { padding-inline:14px }

@@ -4,14 +4,16 @@ const options = {
   annuity:{discount:"按实际天数折现",monthly:"按月公式定期供"},
   rounding:{half_up:"四舍五入",half_even:"四舍六入五成双",floor:"舍去不足一分"},
   tail:{last:"末期结清",recast:"逐期重算分摊"},
-  tolerance:{"0":"0 分","1":"1 分"}
+  tolerance:{"0":"0 分","1":"1 分"},
+  amount_unit:{fen:"分",yuan:"元"},rate_unit:{bp:"基点",percent:"百分数"}
 };
 const defaults = () => ({loan_id:"",amount:"",rate:"",term:"",method:"等额本息",start:"",due_day:"",
-  basis:"monthly",annuity:"discount",rounding:"half_up",tail:"last",tolerance:"0",hide:true});
+  basis:"monthly",annuity:"discount",rounding:"half_up",tail:"last",tolerance:"0",hide:true,
+  amount_unit:"fen",rate_unit:"bp"});
 const fmt = n=>n.toLocaleString("zh-CN");
 export function createTrial({$,state,esc,btn,modal,notify,post,task,download,encode,archive}) {
   let data=defaults(), source=null, mode="single", demo=false, visited=false;
-  let result=null, request=null, filter="";
+  let result=null, request=null, filter="", focused=null;
   const batch=()=>mode==="batch";
   const mapped=k=>batch() && source?.schema.mapping.loan.columns[k];
   const attr=k=>`data-value="${esc(k)}"`;
@@ -19,17 +21,18 @@ export function createTrial({$,state,esc,btn,modal,notify,post,task,download,enc
   function body() {
     const {loan_id,amount,rate,term,method,start,due_day,basis,annuity,rounding,tail,tolerance,hide}=data;
     const payload={mode,settings:{start,due_day,basis,annuity,rounding,tail},tolerance:Number(tolerance),hide};
-    if (source) Object.assign(payload,{id:source.id,mapping:source.schema.mapping});
+    if (source) Object.assign(payload,{id:source.id,mapping:source.schema.mapping,
+      amount_unit:data.amount_unit,rate_unit:data.rate_unit});
     if (!batch()) payload.loan={loan_id,amount,rate,term,method};
     return payload;
   }
-  async function run(kind="",page=0) {
+  async function run(kind="",page=0,focus=null,analysisPage=0) {
     const input=body();
-    const response=await post("trial",{...input,kind,page});
-    result=response; request=input; filter=kind;
+    const response=await post("trial",{...input,kind,page,loan_index:focus?.index,analysis_page:analysisPage});
+    result=response; request=input; filter=kind; focused=focus;
   }
   function clear() {
-    result=null; request=null; filter="";
+    result=null; request=null; filter=""; focused=null;
     $("message").hidden=true;
   }
   async function sample() {
@@ -56,7 +59,9 @@ export function createTrial({$,state,esc,btn,modal,notify,post,task,download,enc
       <div class="file-controls">
       ${btn("trialPick",source?"更换文件":batch()?"导入借据和实际计划":"导入实际计划","upload")}
       ${state.db?.files?btn("trialCurrent","用当前表格","","plain"):""}</div>
-      <small>Excel / CSV · 文件金额用分，年利率用基点。${batch()?"选中的表内口径优先。":"仅对比同一借据号，未导入时只生成预期计划。"}</small></div>`;
+      <small>Excel / CSV · ${source?"金额用"+options.amount_unit[data.amount_unit]+
+        (batch()?"，年利率用"+options.rate_unit[data.rate_unit]:""):"导入后可选择文件单位"}。
+        ${batch()?"选中的表内口径优先。":"仅对比同一借据号，未导入时只生成预期计划。"}</small></div>`;
   }
 
   function form() {
@@ -78,6 +83,32 @@ export function createTrial({$,state,esc,btn,modal,notify,post,task,download,enc
       ${batch()?"":sourceBox()}
       ${btn("trialRun",source||batch()?"试算并对比":"生成预期计划","play","primary",batch()&&!source?"disabled":"")}
       </section>`;
+  }
+
+  function analysis(info) {
+    if (!info.total) return "";
+    const page=info.page, pages=Math.ceil(info.total/info.limit);
+    const matched=(info.counts.exact||0)+(info.counts.tolerant||0)+(info.counts.ambiguous||0);
+    const finding=f=>{
+      const alt=f.alternatives.map(v=>`<div class="reason-alt">${esc(v)}</div>`).join("");
+      const residual=f.remaining===null?"":f.remaining===0?
+        `${f.periods} 期的日期和金额全部吻合`:`仍有 ${fmt(f.remaining)} 项非零金额差，在容差内`;
+      return `<article class="reason-card ${f.status}">
+        <div class="reason-heading"><b>${esc(f.loan_id)}</b><span class="reason-label">${esc(f.label)}</span>
+          <strong>${esc(f.title)}</strong>
+          ${btn("trialFocus",`查看 ${fmt(f.differences)} 项`,"","plain",attr(f.index))}</div>
+        ${alt}<p>${esc(f.evidence)}</p>
+        <small>${residual?esc(residual)+(f.status==="ambiguous"?"。"+esc(f.suggestion):"。"):esc(f.suggestion)}</small>
+      </article>`;
+    };
+    return `<section class="panel reasons" aria-label="差异原因分析">
+      <div class="trial-line"><h2>差异原因分析</h2>${btn("trialHow","分析依据","help","plain")}</div>
+      <p class="reason-caption">${fmt(info.total)} 组差异中，${fmt(matched)} 组找到候选口径。请核对合同，原始差异保持不变。</p>
+      ${info.items.map(finding).join("")}
+      ${pages>1?`<div class="trial-pages"><small>第 ${page+1} / ${pages} 页</small>
+        ${btn("trialReasonsPrev","上一组","","plain",page?"":"disabled")}
+        ${btn("trialReasonsNext","下一组","","plain",page+1<pages?"":"disabled")}</div>`:""}
+    </section>`;
   }
 
   function outputs() {
@@ -106,22 +137,24 @@ export function createTrial({$,state,esc,btn,modal,notify,post,task,download,enc
       <div class="trial-stats">${stats.map(([label,n])=>`<div><small>${label}</small><b>${fmt(n)}</b></div>`).join("")}</div>
       <div class="trial-policies">${Object.entries(r.policies).map(([k,n])=>`<div>${esc(k)}<span>${n} 笔</span></div>`).join("")}</div>
       ${r.ignored?`<p class="trial-caution">已排除其他借据的 ${fmt(r.ignored)} 行，只对比所填借据号。</p>`:""}</section>
-      <section class="panel trial-results">
+      ${analysis(r.analysis)}
+      <section class="panel trial-results" id="trialDifferences" tabindex="-1">
         <div class="trial-line"><h2>逐期差异 <small>金额单位为分</small></h2>
         <select id="trialKind" aria-label="筛选差异类型">${select({"":"全部差异",...Object.fromEntries(Object.entries(r.counts).map(([k,n])=>[k,k+" ("+n+")"]))},filter)}</select></div>
+        ${focused?`<div class="trial-focus"><b>${esc(focused.loan_id)}</b>${btn("trialAll","显示全部借据","","plain")}</div>`:""}
         <div class="trial-note">差额 = 实际 − 预期。金额容差 ${r.tolerance} 分，日期和结构单独比较。请先核对合同口径。</div>
         ${r.rows.length?`<div class="trial-scroll"><table><thead><tr>${["借据号","期次","类型","字段","预期","实际","差额","复核提示"].map(h=>`<th>${h}</th>`).join("")}</tr></thead>
-        <tbody>${r.rows.map(row).join("")}</tbody></table></div>`:'<div class="trial-ok">本次所选口径下未发现超出容差的差异。</div>'}
+        <tbody>${r.rows.map(row).join("")}</tbody></table></div>`:`<div class="trial-ok">${r.differences?"此筛选下没有差异。":"本次所选口径下未发现超出容差的差异。"}</div>`}
         <div class="trial-pages"><small>共 ${fmt(r.total)} 项 · 第 ${r.page+1} / ${pages} 页</small>
           ${btn("trialPrev","上一页","","plain",r.page?"":"disabled")}${btn("trialNext","下一页","","plain",r.page+1<pages?"":"disabled")}</div>
       </section>`;
-    $("trialKind").onchange=e=>task(()=>run(e.target.value,0));
+    $("trialKind").onchange=e=>task(()=>run(e.target.value,0,focused,r.analysis.page));
   }
 
   function render() {
     $("title").textContent="贷款试算";
     $("demoTag").hidden=!demo;
-    $("meta").textContent="按借据参数独立试算，定位与实际还款计划的差异。";
+    $("meta").textContent="逐期核对实际计划，按整笔借据验证可能的差异原因。";
     $("foot").textContent="仅用于测试复核 · 试算差异不代表系统错误 · 完整预期计划及逐笔口径见 Excel";
     if (!visited && !state.busy) {
       visited=true;
@@ -149,7 +182,10 @@ export function createTrial({$,state,esc,btn,modal,notify,post,task,download,enc
     const specs=schema.tables.filter(t=>batch()||t.key==="repay_plan");
     const list=arr=>Object.fromEntries(arr.map(v=>[v,v]));
     const optionsFor=(arr,value,placeholder)=>select({"":placeholder,...list(arr)},value);
-    modal("核对试算字段",`<p>文件金额使用整数分，年利率用基点。标有「可选」的列留空时使用页面设置。</p>
+    modal("核对试算字段",`<div class="trial-grid trial-units">
+      <label>文件金额单位<select id="trialAmountUnit">${select(options.amount_unit,data.amount_unit)}</select></label>
+      ${batch()?`<label>文件年利率单位<select id="trialRateUnit">${select(options.rate_unit,data.rate_unit)}</select></label>`:""}
+      </div><p id="trialUnitNote"></p><p>「可选」列留空时使用页面设置。已匹配的列优先。</p>
       <div id="mapped">${specs.map(t=>`<section>
         <label class="source-match">${esc(t.label)}<select id="trial-${t.key}">${optionsFor(Object.keys(tables),schema.mapping[t.key].source,"请选择数据表")}</select></label>
         <div id="trial-cols-${t.key}"></div></section>`).join("")}</div>`,"确认字段",()=>{
@@ -166,16 +202,26 @@ export function createTrial({$,state,esc,btn,modal,notify,post,task,download,enc
         next[t.key]={source:src,columns};
       }
       if (batch() && next.loan.source===next.repay_plan.source) throw new Error("请选择两张不同的数据表。");
+      data.amount_unit=$("trialAmountUnit").value;
+      if (batch()) data.rate_unit=$("trialRateUnit").value;
       schema.mapping=next;
       clear(); render();
     },"template-dialog");
+    function units() {
+      const yuan=$("trialAmountUnit").value==="yuan", percent=$("trialRateUnit")?.value==="percent";
+      $("trialUnitNote").textContent=(yuan?"12.34 元换算为 1234 分":"金额用整数分")+
+        (batch()?(percent?"，12 或 12% 换算为 1200 基点":"，12% 请填 1200 基点"):"")+"。所有金额列使用同一单位。";
+    }
+    $("trialAmountUnit").onchange=units;
+    if (batch()) $("trialRateUnit").onchange=units;
+    units();
     for (const t of specs) {
       const src=$("trial-"+t.key);
       function draw(initial) {
         const current=initial?schema.mapping[t.key].columns:t.matches[src.value]||{};
         $("trial-cols-"+t.key).innerHTML=Object.entries(t.fields).map(([k,label])=>{
           const opt=schema.optional.includes(k);
-          return `<label>${esc(label)}${opt?"（可选）":""}<select id="trial-${t.key}-${k}">
+          return `<label>${esc(label.replace(/（分）|（基点）/g,""))}${opt?"（可选）":""}<select id="trial-${t.key}-${k}">
             ${optionsFor(tables[src.value]||[],current[k],opt?"使用页面设置":"请选择")}</select></label>`;
         }).join("");
       }
@@ -192,7 +238,7 @@ export function createTrial({$,state,esc,btn,modal,notify,post,task,download,enc
       if (!name) throw new Error("请填写批次名称。");
       task(async()=>{
         const expected={...result};
-        for(const k of ["rows","total","page","limit"]) delete expected[k];
+        for(const k of ["rows","total","page","limit","analysis","sources","units"]) delete expected[k];
         const saved=await post("trial/save",{...request,name,expected,labels:!!$("trialLabels")?.checked});
         $("dialog").close();
         await archive.refresh(saved.id);
@@ -206,6 +252,7 @@ export function createTrial({$,state,esc,btn,modal,notify,post,task,download,enc
 
   function useFile(db) {
     if (demo) data=defaults();
+    data.amount_unit="fen"; data.rate_unit="bp";
     data.hide=true;
     demo=false; source=db; clear();
     mapping();
@@ -236,7 +283,20 @@ export function createTrial({$,state,esc,btn,modal,notify,post,task,download,enc
       <h3>舍入与尾差</h3><p>每期利息和定额分别舍入到分。末期结清保持前期定额，逐期重算按剩余本金和剩余期限重算定额。最后一期均结清余额。</p>
       <h3>比较范围</h3><p>按借据号和期次唯一对齐。缺期、多期和重复期只报告结构差异。仅用于固定利率常规还款，未考虑提前还款、逾期及节假日调整。</p></article>`),
     trialRun:()=>task(async()=>{clear();await run();}),
-    trialPrev:()=>task(()=>run(filter,result.page-1)),trialNext:()=>task(()=>run(filter,result.page+1)),
+    trialHow:()=>modal("如何理解原因分析",`<article>
+      <h3>先核对记录</h3><p>只分析有差异的借据。缺期、重复、格式异常等情况先修正数据。借据号无法匹配的记录单独列出。</p>
+      <h3>逐笔尝试其他口径</h3><p>保留本金、利率、还款方式、期限和放款日，尝试不同计息方式、期供算法、舍入和尾差。只有日期能唯一对应另一个固定还款日时才尝试改日。</p>
+      <h3>保留所有并列结果</h3><p>各期还款日须相同，四个金额字段均需在容差内。优先非零差额最少、修改项最少的组合。即使逐项吻合，也请按合同复核。分析不会修改结果、历史或源文件。</p></article>`),
+    trialFocus:(_,v)=>task(async()=>{
+      const target=result.analysis.items.find(f=>f.index===Number(v));
+      await run("",0,target,result.analysis.page);
+      requestAnimationFrame(()=>$("trialDifferences")?.focus());
+    }),
+    trialAll:()=>task(()=>run("",0,null,result.analysis.page)),
+    trialReasonsPrev:()=>task(()=>run("",0,null,result.analysis.page-1)),
+    trialReasonsNext:()=>task(()=>run("",0,null,result.analysis.page+1)),
+    trialPrev:()=>task(()=>run(filter,result.page-1,focused,result.analysis.page)),
+    trialNext:()=>task(()=>run(filter,result.page+1,focused,result.analysis.page)),
     trialSave:save,trialExport:()=>task(async()=>{
       const blob=await post("trial/xlsx",request);
       download(blob,"fin-data-check-贷款试算.xlsx",blob.type);

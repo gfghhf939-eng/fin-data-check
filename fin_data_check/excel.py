@@ -67,6 +67,7 @@ def _sheet(archive, name, headers, rows):
                   "已校验": 15, "跳过": 12, "异常": 12, "单位": 10, "状态": 15,
                   "定位字段": 38, "判定依据": 42, "说明": 56, "结果": 32, "处理备注": 36,
                   "口径或结果": 85, "按日等额本息算法": 34, "复核提示": 42, "实际值（金额为分）": 28}
+        widths.update({"复核证据": 55, "可能原因": 35, "候选调整（仅供复核）": 70, "核对建议": 55})
         for i, title in enumerate(headers, 1):
             width = widths.get(title, max(20, min(45, len(title)*2 + 5)))
             write(f'<col min="{i}" max="{i}" width="{width}" customWidth="1"/>')

@@ -161,7 +161,9 @@ def verify(origin, folder):
     require(post("trial", dict(request, tolerance=1))["differences"] == 11, "试算容差异常")
     report = post("trial/xlsx", request)
     with closing(load_workbook(BytesIO(report))) as wb:
-        require(wb.sheetnames == ["试算口径", "借据", "预期计划", "差异明细"], "试算报告缺表")
+        require(wb.sheetnames == ["试算口径", "借据", "预期计划", "差异明细", "原因分析"], "试算报告缺表")
+        require(wb["原因分析"].max_row == 4 and "按日365 → 按月" in wb["原因分析"]["G2"].value,
+                "试算差异原因分析不完整")
         require(wb["差异明细"].max_row == 17 and wb["预期计划"].max_row == 9, "试算报告明细不完整")
     first = post("trial/save", dict(request, name="贷款初检"))
     fixed = post(

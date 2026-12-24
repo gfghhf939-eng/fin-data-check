@@ -212,12 +212,12 @@ class _Server(ThreadingHTTPServer):
         self.sheet_tables.pop(token,None)
         directory.cleanup()
 
-    def _load(self, name: str, data: bytes | None = None, *, sheets=None) -> dict:
+    def _load(self, name: str, data: bytes | None = None, *, sheets=None, trial=False) -> dict:
         directory = TemporaryDirectory(prefix="fin-data-check-")
         path = Path(directory.name) / "data.db"
         try:
             if sheets is not None:
-                import_files(sheets, path)
+                import_files(sheets, path, allow_percent=trial)
             elif data is None:
                 create_demo(path)
             else:
@@ -271,7 +271,7 @@ class _Server(ThreadingHTTPServer):
                     raise ValueError("文件格式无效")
                 sheets.append((_filename(item.get("name")), base64.b64decode(item["data"], validate=True)))
             names = [name for name, _ in sheets]
-            db = self._load("、".join(names), sheets=sheets)
+            db = self._load("、".join(names), sheets=sheets, trial=route == "/api/trial/files")
             if route == "/api/trial/files":
                 db["schema"] = trial_fields(db["tables"])
             return {**db, "files": names}

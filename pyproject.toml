@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fin-data-check"
-version = "0.6.0"
-description = "本机校验 Excel、CSV 与数据库，支持业务模板、YAML 规则、跨表对账和异常清单"
+version = "0.7.0"
+description = "在本机独立试算贷款，逐期核对还款计划并分析差异原因，支持 Excel、CSV、数据库对账与整改跟踪"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -14,6 +14,11 @@ keywords = ["data-quality", "testing", "validation", "数据校验", "金融测�
 
 [project.optional-dependencies]
 mysql = ["pymysql>=1.0"]
+
+[project.urls]
+Homepage = "https://github.com/gfghhf939-eng/fin-data-check"
+Documentation = "https://github.com/gfghhf939-eng/fin-data-check/blob/main/docs/trial.md"
+Issues = "https://github.com/gfghhf939-eng/fin-data-check/issues"
 
 [project.scripts]
 fin-data-check = "fin_data_check.cli:main"

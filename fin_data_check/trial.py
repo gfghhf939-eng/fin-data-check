@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 
+from . import diagnosis
 from .excel import _book
 from .loan import ANNUITY, BASIS, ROUNDING, TAIL, schedule
 from .trial_data import integer, iso_date, read_inputs
@@ -65,11 +67,18 @@ class Trial:
         self.compared = actual is not None
         self.expected = {}
         self.diffs = []
+        self.diff_indices = []
+        self.issue_counts = defaultdict(Counter)
+        self.observed = {}
+        self._indices = {}
+        self.sources = {}
+        self.units = {}
         self.checks = {field: [] for field in (STRUCTURE, *COLUMNS.values())}
         self.ignored = self.matched = self.within = self.actual_count = 0
         self.policies = Counter()
         self._ids = {}
         for n, (loan, policy) in enumerate(contracts, 1):
+            self._indices[loan.loan_id] = n
             self._ids[loan.loan_id] = f"借据{n:04}" if hide else loan.loan_id
             try:
                 periods = schedule(loan, policy)
@@ -91,6 +100,8 @@ class Trial:
         if len(self.diffs) >= MAX_ISSUES:
             raise ValueError("差异明细超过 5 万条，请缩小批次，避免导出不完整结果")
         self.diffs.append(Difference(self._id(key[0]), key[1], kind, field, expected, actual, delta, note))
+        self.diff_indices.append(self._indices.get(key[0], 0))
+        self.issue_counts[key[0] if key[0] in self._indices else None][kind] += 1
 
     def _compare(self, actual, single):
         groups = defaultdict(list)
@@ -103,9 +114,7 @@ class Trial:
                 or len(key) > 64
                 or not key.isprintable()
             ):
-                self._add(
-                    ("", "—"), "无效定位", "借据号", "有效编号", "无效", f"实际计划第 {n} 条，无法定位"
-                )
+                self._add(("", "—"), "无效定位", "借据号", "有效编号", "无效", f"实际计划第 {n} 条，无法定位")
                 self.checks[STRUCTURE].append((("", None), "fail"))
                 continue
             if single and key not in self._ids:
@@ -147,6 +156,7 @@ class Trial:
                 continue
             self.matched += 1
             values = [r.due.isoformat(), r.principal, r.interest, r.total, r.remaining]
+            observed = []
             for (field, label), expected in zip(COLUMNS.items(), values):
                 raw = records[0][field]
                 status = "pass"
@@ -163,6 +173,7 @@ class Trial:
                         "须为有效 YYYY-MM-DD" if field == "due_date" else "须为非负整数分，不按零处理",
                     )
                 else:
+                    observed.append(value)
                     if field == "due_date":
                         if value != expected:
                             status = "fail"
@@ -183,6 +194,12 @@ class Trial:
                         elif delta:
                             self.within += 1
                 self.checks[label].append((key, status))
+            if len(observed) == len(values):
+                self.observed[key] = tuple(observed)
+
+    @cached_property
+    def findings(self):
+        return diagnosis.diagnose(self) if self.diffs else []
 
     def summary(self):
         return {
@@ -209,9 +226,19 @@ class Trial:
             or (kind and kind not in self.counts)
         ):
             raise ValueError("无效的差异分类或页码")
-        items = [d for d in self.diffs if not kind or d.kind == kind]
+        selected = body.get("loan_index")
+        if selected is not None and (type(selected) is not int or selected not in self.diff_indices):
+            raise ValueError("请选择有差异的借据")
+        items = [
+            d
+            for d, idx in zip(self.diffs, self.diff_indices)
+            if (not kind or d.kind == kind) and (selected is None or idx == selected)
+        ]
         return dict(
             **self.summary(),
+            analysis=diagnosis.preview(self.findings, body.get("analysis_page", 0)),
+            sources=self.sources,
+            units=self.units,
             page=page,
             limit=PAGE_SIZE,
             total=len(items),
@@ -282,68 +309,99 @@ class Trial:
             for (k, _), r in self.expected.items()
         )
         changes = (
-            [d.loan_id, d.period, d.kind, d.field, d.expected, d.actual, d.delta, d.note]
-            for d in self.diffs
+            [d.loan_id, d.period, d.kind, d.field, d.expected, d.actual, d.delta, d.note] for d in self.diffs
         )
-        return _book(
-            [
-                ("试算口径", ["项目", "口径或结果"], summary),
+        if self.units:
+            summary.append(
+                ["文件输入单位", "，".join(self.units.values()) + "。报告金额均为整数分，利率均为基点。"]
+            )
+        if self.sources:
+            summary.append(["表内优先字段", "、".join(self.sources.values())])
+        if self.compared:
+            summary.append(
+                [
+                    "原因分析",
+                    "只列有差异的借据。候选须整笔吻合，优先非零差额最少、改动最少的口径。仅供复核，不改变原结果。",
+                ]
+            )
+        sheets = [
+            ("试算口径", ["项目", "口径或结果"], summary),
+            (
+                "借据",
+                [
+                    "借据号",
+                    "放款本金（分）",
+                    "年利率（基点）",
+                    "总期数",
+                    "还款方式",
+                    "放款日",
+                    "约定还款日",
+                    "计息口径",
+                    "按日等额本息算法",
+                    "舍入方式",
+                    "尾差处理",
+                ],
+                terms,
+            ),
+            (
+                "预期计划",
+                [
+                    "借据号",
+                    "期次",
+                    "还款日",
+                    "本期本金（分）",
+                    "利息（分）",
+                    "期供（分）",
+                    "剩余本金（分）",
+                    "期间天数",
+                    "期初本金（分）",
+                ],
+                plan,
+            ),
+            (
+                "差异明细",
+                [
+                    "借据号",
+                    "期次",
+                    "差异类型",
+                    "字段",
+                    "预期值（金额为分）",
+                    "实际值（金额为分）",
+                    "实际减预期（分）",
+                    "复核提示",
+                ],
+                changes,
+            ),
+        ]
+        if self.compared:
+            sheets.append(
                 (
-                    "借据",
+                    "原因分析",
                     [
                         "借据号",
-                        "放款本金（分）",
-                        "年利率（基点）",
-                        "总期数",
-                        "还款方式",
-                        "放款日",
-                        "约定还款日",
-                        "计息口径",
-                        "按日等额本息算法",
-                        "舍入方式",
-                        "尾差处理",
+                        "匹配状态",
+                        "可能原因",
+                        "合同期数",
+                        "原差异项",
+                        "复核证据",
+                        "候选调整（仅供复核）",
+                        "候选非零金额项",
+                        "核对建议",
                     ],
-                    terms,
-                ),
-                (
-                    "预期计划",
-                    [
-                        "借据号",
-                        "期次",
-                        "还款日",
-                        "本期本金（分）",
-                        "利息（分）",
-                        "期供（分）",
-                        "剩余本金（分）",
-                        "期间天数",
-                        "期初本金（分）",
-                    ],
-                    plan,
-                ),
-                (
-                    "差异明细",
-                    [
-                        "借据号",
-                        "期次",
-                        "差异类型",
-                        "字段",
-                        "预期值（金额为分）",
-                        "实际值（金额为分）",
-                        "实际减预期（分）",
-                        "复核提示",
-                    ],
-                    changes,
-                ),
-            ]
-        )
+                    diagnosis.excel_rows(self.findings),
+                )
+            )
+        return _book(sheets)
 
 
 def run_trial(body, path=None, tables=None):
-    contracts, actual = read_inputs(body, path, tables)
-    return Trial(
+    contracts, actual, sources, units = read_inputs(body, path, tables)
+    result = Trial(
         contracts,
         actual,
         body.get("tolerance", 0),
         single=body.get("mode", "single") == "single",
         hide=body.get("hide", False),
     )
+    result.sources, result.units = sources, units
+    return result
